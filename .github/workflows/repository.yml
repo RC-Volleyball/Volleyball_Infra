@@ -69,3 +69,5 @@ jobs:
           cmake --build --preset vbi-v2-release
           ctest --preset vbi-v2-release --output-on-failure
           python3 -m unittest discover -s tests/meta -p "test_*.py" -v
+          python3 -m unittest discover -s tests/trace -p "test_*.py" -v
+          python3 -m unittest discover -s tests/control_diag -p "test_*.py" -v

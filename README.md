@@ -1,18 +1,24 @@
 # VBI Toolkit v2
 
-Zero-copy shared-memory transport and tooling built directly on native Eclipse iceoryx2 (`v0.10.0`).
+Zero-copy shared-memory transport and robotics tooling built directly on native Eclipse iceoryx2 (`v0.10.0`).
 
-Instead of wrapping `iceoryx2` inside an opaque topic manager, every component uses native `iox2::Node`, `iox2::Publisher`, and `iox2::Subscriber` with `iox2::bb::Slice<uint8_t>` payloads and a fixed 64-byte `vbi::MsgHeader` out-of-band `user_header`.
+Instead of wrapping `iceoryx2` inside an opaque topic manager, every module uses native `iox2::Node`, `iox2::Publisher`, and `iox2::Subscriber` with `iox2::bb::Slice<uint8_t>` payloads and a fixed 64-byte `vbi::MsgHeader` out-of-band `user_header`.
 
 ## Architecture
 
-| Component | Target | Role |
+| Component | Targets / Binaries | Role |
 | :--- | :--- | :--- |
-| `libs/vbi_meta` | `vbi::meta` | `MsgHeader` (64 B), FNV-1a, boottime clock, `iox2` attribute & POD helpers |
-| `python/vbi/meta.py` | — | Binary `MsgHeader` pack/unpack (`<IHHQQQQQIIQ`) matching C++ |
-| `examples/stereo_observation` | `vbi_stereo_pub`, `vbi_stereo_sub` | Zero-copy 256 B ball obs + 1280x720x3 (~2.76 MB) stereo RGB demo |
-
-Optional Wave 2 hooks are pre-wired in root [CMakeLists.txt](CMakeLists.txt) for `vbi_cdr`, `vbi_mcap`, `vbi_trace`, `vbi_control`, CLI tools (`vbi_bag`, `vbi_trace`, `vbi_bridge`, `vbi_diag`), and their tests.
+| `libs/vbi_meta` | `vbi::meta` | 64 B `MsgHeader`, FNV-1a, boottime clock, `iox2` attribute & POD helpers |
+| `libs/vbi_mcap` | `vbi::mcap` | Self-contained MCAP v0 writer/reader, CRC-32, YAML profile parser |
+| `libs/vbi_cdr` | `vbi::cdr` | Strict `CDR_LE` codec and ROS 2 `.msg` schema registry (`schemas/`) |
+| `libs/vbi_trace` | `vbi::trace` | Non-blocking Perfetto trace ring (`VBI_ENABLE_TRACING=ON\|OFF`) |
+| `libs/vbi_control` | `vbi::control` | POD wire types, deterministic `SafetyGate`, zero-copy `ControlBus` |
+| `python/vbi/` | `meta`, `trace`, `control` | Matching binary wire codecs, `TraceLogger`, Python `SafetyGate` |
+| `tools/vbi_bag` | `vbi-bag` | `record` (continuous / `SIGUSR1` event window), `info`, `play`, `export-*` |
+| `tools/vbi_trace` | `vbi-trace` | Perfetto `collect`, `analyze`, and HTML `open` CLI |
+| `tools/vbi_bridge` | `vbi-bridge-sim`, `vbi-bridge` | YAML-routed `iceoryx2` <-> ROS 2 CDR bridge (`VBI_ENABLE_ROS2`) |
+| `tools/vbi_diag` | `vbi-sys`, `vbi-diag` | Host telemetry publisher (`/sys/stats`) and SHM/topic/node diagnostics |
+| `examples/` | `vbi_stereo_{pub,sub}`, `vbi_rl_{sim_plant,controller}` | Stereo RGB (~2.76 MB) + ball obs and 100 Hz RL control loop demos |
 
 ## Quickstart (Offline Build & Test)
 
@@ -24,25 +30,35 @@ cmake --build --preset vbi-v2-release
 ctest --preset vbi-v2-release
 ```
 
-Run the 2-process stereo observation example:
+Enable Perfetto tracing instrumentation (`VBI_ENABLE_TRACING=ON`):
 
 ```bash
-./build/vbi-v2-release/examples/stereo_observation/vbi_stereo_sub --count 5 &
-./build/vbi-v2-release/examples/stereo_observation/vbi_stereo_pub --count 5
+cmake --preset vbi-v2-trace
+cmake --build --preset vbi-v2-trace
+ctest --preset vbi-v2-trace
 ```
 
-Run the Python metadata tests:
+Run Python unit tests:
 
 ```bash
 python3 -m unittest discover -s tests/meta -p "test_*.py" -v
+python3 -m unittest discover -s tests/trace -p "test_*.py" -v
+python3 -m unittest discover -s tests/control_diag -p "test_*.py" -v
 ```
 
-## CMake Options & Presets
+## CLI Tools & Package Consumption
 
-- `vbi-v2-release`: Release build (`VBI_ENABLE_TRACING=OFF`, `VBI_ENABLE_ROS2=OFF`).
-- `vbi-v2-trace`: RelWithDebInfo with `VBI_ENABLE_TRACING=ON` and offline Perfetto SDK.
-- `find_package(vbi CONFIG REQUIRED)` exports `vbi::meta` after `cmake --install`.
+- `vbi-bag`: record, inspect, replay, split/merge, and export CSV/images (`docs/mcap.md`).
+- `vbi-trace`: capture `.pftrace`, query latency flows, and render HTML (`docs/trace.md`).
+- `vbi-bridge-sim` / `vbi-bridge`: route CDR topics between `iceoryx2` and ROS 2 (`docs/ros-bridge.md`).
+- `vbi-sys` / `vbi-diag`: publish `/sys/stats` and inspect SHM/topics/nodes (`docs/diag.md`).
+- `find_package(vbi CONFIG REQUIRED)` (after `cmake --install`) exports `vbi::meta`, `vbi::mcap`, `vbi::cdr`, `vbi::trace`, and `vbi::control`.
 
 ## Documentation
 
 - [Meta Wire Contract & iceoryx2 Helpers](docs/meta.md)
+- [MCAP Recording, Replay & Export (`vbi::mcap`, `vbi-bag`)](docs/mcap.md)
+- [Perfetto Tracing & Latency Analysis (`vbi::trace`, `vbi-trace`)](docs/trace.md)
+- [ROS 2 / CDR Bridge (`vbi::cdr`, `vbi-bridge`)](docs/ros-bridge.md)
+- [RL Control Loop & Safety Gate (`vbi::control`)](docs/control-layer.md)
+- [Host Telemetry & Native Diagnostics (`vbi-sys`, `vbi-diag`)](docs/diag.md)
