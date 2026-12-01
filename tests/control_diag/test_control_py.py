@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 import struct
 import sys
 import unittest
@@ -317,6 +318,94 @@ class SafetyGateParityTests(unittest.TestCase):
         self.assertTrue(out_stale.timed_out)
         self.assertEqual(out_stale.reason, SafetyReason.STATE_TIMEOUT)
         self.assertEqual(out_stale.command.mode, ControlMode.ESTOP)
+
+    def test_axis_wise_slew_post_ellipse_and_200_step_contract_parity(self) -> None:
+        limits = SafetyLimits(
+            max_vx=1.8,
+            max_vy=1.2,
+            max_wz=2.5,
+            max_accel_xy=0.0,
+            max_accel_x=4.5,
+            max_accel_y=3.0,
+            max_accel_wz=6.0,
+            max_residual_ratio=0.05,
+            command_timeout_ns=200_000_000,
+            residual_timeout_ns=100_000_000,
+            state_timeout_ns=200_000_000,
+            residual_is_normalized=True,
+            reject_out_of_range_residual=True,
+        )
+        gate = SafetyGate(limits)
+
+        def ref_ellipse(vx: float, vy: float, wz: float) -> tuple[float, float, float]:
+            planar = math.hypot(vx / limits.max_vx, vy / limits.max_vy)
+            s = 1.0 / max(1.0, planar)
+            wz_c = min(max(wz, -limits.max_wz), limits.max_wz)
+            return vx * s, vy * s, wz_c
+
+        rng = random.Random(42)
+        now = 10_000_000_000
+        dt_s = 0.02
+        dt_ns = 20_000_000
+        prev = (0.0, 0.0, 0.0)
+        has_prev = False
+
+        for step in range(200):
+            now += dt_ns
+            state = ChassisState(stamp_ns=now)
+            cvx = rng.uniform(-2.4, 2.4)
+            cvy = rng.uniform(-1.8, 1.8)
+            cwz = rng.uniform(-3.5, 3.5)
+            rvx = rng.uniform(-1.3, 1.3)
+            rvy = rng.uniform(-1.3, 1.3)
+            rwz = rng.uniform(-1.3, 1.3)
+            rl_stale = (step % 17) == 0
+            r_stamp = now - 150_000_000 if rl_stale else now
+
+            classic = ControlCommand(
+                stamp_ns=now, seq=step + 1, mode=ControlMode.CLASSIC, vx=cvx, vy=cvy, wz=cwz
+            )
+            rl = ControlCommand(
+                stamp_ns=r_stamp,
+                seq=step + 1,
+                mode=ControlMode.RL_RESIDUAL,
+                vx=cvx,
+                vy=cvy,
+                wz=cwz,
+                residual_vx=rvx,
+                residual_vy=rvy,
+                residual_wz=rwz,
+            )
+            out = gate.step(rl, state, now, classic_fallback=classic)
+
+            if rl_stale or max(abs(rvx), abs(rvy), abs(rwz)) > 1.0:
+                req = (cvx, cvy, cwz)
+            else:
+                req = (
+                    cvx + rvx * limits.max_residual_ratio * limits.max_vx,
+                    cvy + rvy * limits.max_residual_ratio * limits.max_vy,
+                    cwz + rwz * limits.max_residual_ratio * limits.max_wz,
+                )
+            lim_v = ref_ellipse(*req)
+            if has_prev:
+                slewed = (
+                    prev[0] + min(max(lim_v[0] - prev[0], -limits.max_accel_x * dt_s), limits.max_accel_x * dt_s),
+                    prev[1] + min(max(lim_v[1] - prev[1], -limits.max_accel_y * dt_s), limits.max_accel_y * dt_s),
+                    prev[2] + min(max(lim_v[2] - prev[2], -limits.max_accel_wz * dt_s), limits.max_accel_wz * dt_s),
+                )
+                expected = ref_ellipse(*slewed)
+            else:
+                expected = lim_v
+                has_prev = True
+            prev = expected
+
+            self.assertAlmostEqual(out.command.vx, expected[0], places=12)
+            self.assertAlmostEqual(out.command.vy, expected[1], places=12)
+            self.assertAlmostEqual(out.command.wz, expected[2], places=12)
+            self.assertLessEqual(
+                math.hypot(out.command.vx / limits.max_vx, out.command.vy / limits.max_vy),
+                1.0 + 1e-12,
+            )
 
 
 if __name__ == "__main__":

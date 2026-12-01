@@ -511,6 +511,86 @@ TEST(ControlBusIpcTest, TwoProcessRoundtripZeroCopy) {
     EXPECT_EQ(rx_cmd.strike_trigger, 1U);
 }
 
+TEST(SafetyGateTest, AxisWiseSlewPostEllipseResidualTimeoutAndRejectOutOfRange) {
+    SafetyLimits limits;
+    limits.max_vx = 1.5;
+    limits.max_vy = 1.0;
+    limits.max_wz = 2.5;
+    limits.max_accel_x = 5.0;
+    limits.max_accel_y = 2.0;
+    limits.max_accel_wz = 10.0;
+    limits.max_residual_ratio = 0.05;
+    limits.residual_is_normalized = true;
+    limits.reject_out_of_range_residual = true;
+    limits.command_timeout_ns = 200000000ULL;
+    limits.residual_timeout_ns = 100000000ULL;
+    limits.state_timeout_ns = 200000000ULL;
+    SafetyGate gate(limits);
+
+    const uint64_t t0 = 5000000000ULL;
+    ChassisState state{};
+    state.stamp_ns = t0;
+
+    // 1) Move cleanly to boundary (max_vx, 0)
+    ControlCommand c0{};
+    c0.stamp_ns = t0;
+    c0.seq = 1U;
+    c0.mode = ControlMode::kClassic;
+    c0.vx = 1.5;
+    c0.vy = 0.0;
+    const auto o0 = gate.step(c0, state, t0);
+    EXPECT_EQ(o0.reason, SafetyReason::kOk);
+    EXPECT_NEAR(o0.command.vx, 1.5, 1e-9);
+
+    // 2) Turn rapidly toward (1.5, 0.8): axis-wise slew tries to keep vx=1.5 while vy steps to
+    // 0.2, which would poke outside the ellipse unless re-projected after slew!
+    const uint64_t t1 = t0 + 100000000ULL;
+    state.stamp_ns = t1;
+    ControlCommand c1{};
+    c1.stamp_ns = t1;
+    c1.seq = 2U;
+    c1.mode = ControlMode::kClassic;
+    c1.vx = 1.5;
+    c1.vy = 0.8;
+    const auto o1 = gate.step(c1, state, t1);
+    EXPECT_TRUE(o1.clamped);
+    EXPECT_LE(std::hypot(o1.command.vx / limits.max_vx, o1.command.vy / limits.max_vy),
+              1.0 + 1e-12);
+
+    // 3) Out-of-range normalized residual (>1.0) stripped -> kFallbackToClassic
+    const uint64_t t2 = t1 + 20000000ULL;
+    state.stamp_ns = t2;
+    ControlCommand bad_rl{};
+    bad_rl.stamp_ns = t2;
+    bad_rl.seq = 3U;
+    bad_rl.mode = ControlMode::kRlResidual;
+    bad_rl.vx = 0.5;
+    bad_rl.residual_vx = 1.5;
+    const auto o2 = gate.step(bad_rl, state, t2);
+    EXPECT_EQ(o2.reason, SafetyReason::kFallbackToClassic);
+    EXPECT_EQ(o2.command.mode, ControlMode::kClassic);
+    EXPECT_DOUBLE_EQ(o2.command.residual_vx, 0.0);
+
+    // 4) Residual stale (>100ms) with fresh classic_fallback (<200ms) -> kFallbackToClassic
+    const uint64_t t3 = t2 + 120000000ULL;
+    state.stamp_ns = t3;
+    ControlCommand stale_rl{};
+    stale_rl.stamp_ns = t2; // age = 120ms > residual_timeout_ns(100ms)
+    stale_rl.seq = 4U;
+    stale_rl.mode = ControlMode::kRlResidual;
+    stale_rl.vx = 0.5;
+    stale_rl.residual_vx = 0.5;
+    ControlCommand fresh_classic{};
+    fresh_classic.stamp_ns = t3;
+    fresh_classic.seq = 4U;
+    fresh_classic.mode = ControlMode::kClassic;
+    fresh_classic.vx = 0.5;
+    const auto o3 = gate.step(stale_rl, state, t3, &fresh_classic);
+    EXPECT_EQ(o3.reason, SafetyReason::kFallbackToClassic);
+    EXPECT_TRUE(o3.timed_out);
+    EXPECT_EQ(o3.command.mode, ControlMode::kClassic);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

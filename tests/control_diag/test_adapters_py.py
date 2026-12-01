@@ -251,6 +251,72 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(out_stale.safety.reason, SafetyReason.STATE_TIMEOUT)
         self.assertEqual(out_stale.cmd_vel_xyz, (0.0, 0.0, 0.0))
 
+    def test_step_split_watchdogs_and_sim_wheel_reorder(self) -> None:
+        # 1) SimControlAdapter wheel_reorder maps FR,FL,RL,RR -> FL,FR,RL,RR
+        def unordered_plant(
+            cmd: ControlCommand, now_ns: int
+        ) -> tuple[BallObservation3D, ChassisState]:
+            ball = BallObservation3D(stamp_ns=now_ns, frame_idx=1, valid=True)
+            state = ChassisState(
+                stamp_ns=now_ns,
+                seq=1,
+                wheel_angles=(10.0, 20.0, 30.0, 40.0),
+                wheel_speeds=(1.0, 2.0, 3.0, 4.0),
+            )
+            return ball, state
+
+        sim = SimControlAdapter(unordered_plant, mode="lockstep", wheel_reorder=(1, 0, 2, 3))
+        res = sim.step(ControlCommand(stamp_ns=1_000_000_000, seq=1, mode=ControlMode.CLASSIC), now_ns=1_000_000_000)
+        self.assertEqual(res.chassis_state.wheel_angles, (20.0, 10.0, 30.0, 40.0))
+        self.assertEqual(res.chassis_state.wheel_speeds, (2.0, 1.0, 3.0, 4.0))
+
+        # 2) RealChassisAdapter.step_split with axis-wise limits & 4 watchdogs
+        limits = SafetyLimits(
+            max_vx=2.0,
+            max_vy=1.0,
+            max_wz=3.0,
+            max_accel_xy=0.0,
+            max_accel_x=50.0,
+            max_accel_y=50.0,
+            max_accel_wz=50.0,
+            max_residual_ratio=0.05,
+            command_timeout_ns=200_000_000,
+            residual_timeout_ns=100_000_000,
+            state_timeout_ns=200_000_000,
+            residual_is_normalized=True,
+            reject_out_of_range_residual=True,
+        )
+        adapter = RealChassisAdapter(
+            RealChassisConfig(limits=limits, estop_heartbeat_timeout_ns=200_000_000)
+        )
+        bt = now_boottime_ns()
+        rt = now_realtime_ns()
+        adapter.update_estop_heartbeat(active=False, now_ns=bt)
+        ros_chassis = {
+            "header": {"stamp": {"sec": rt // 1_000_000_000, "nanosec": rt % 1_000_000_000}},
+            "all_motors_online": True,
+            "all_motors_healthy": True,
+        }
+        out_rl = adapter.step_split((0.4, 0.0, 0.0), bt, (0.5, 0.0, 0.0), bt, ros_chassis, now_ns=bt, seq=1)
+        self.assertEqual(out_rl.safety.reason, SafetyReason.OK)
+        self.assertAlmostEqual(out_rl.cmd_vel_xyz[0], 0.45)
+
+        # Residual stale -> fallback to classic
+        bt2 = bt + 20_000_000
+        out_fb = adapter.step_split(
+            (0.4, 0.0, 0.0), bt2, (0.5, 0.0, 0.0), bt - 150_000_000, ros_chassis, now_ns=bt2, seq=2
+        )
+        self.assertEqual(out_fb.safety.reason, SafetyReason.FALLBACK_TO_CLASSIC)
+        self.assertAlmostEqual(out_fb.cmd_vel_xyz[0], 0.4)
+
+        # Classic stale -> zero stop even with fresh residual
+        bt3 = bt2 + 20_000_000
+        out_zero = adapter.step_split(
+            (0.4, 0.0, 0.0), bt3 - 300_000_000, (0.5, 0.0, 0.0), bt3, ros_chassis, now_ns=bt3, seq=3
+        )
+        self.assertEqual(out_zero.safety.reason, SafetyReason.WATCHDOG_TIMEOUT)
+        self.assertEqual(out_zero.cmd_vel_xyz, (0.0, 0.0, 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

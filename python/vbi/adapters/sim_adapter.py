@@ -45,17 +45,23 @@ class SimControlAdapter:
         limits: SafetyLimits | None = None,
         bus: ControlBus | None = None,
         trace_logger: TraceLogger | None = None,
+        wheel_reorder: tuple[int, int, int, int] | None = None,
     ) -> None:
         if mode not in ("lockstep", "sil"):
             raise ValueError(f"Unsupported SimControlAdapter mode: {mode!r}")
         if mode == "sil" and bus is None:
             raise ValueError("SIL mode requires an active vbi.ipc.ControlBus instance")
+        if wheel_reorder is not None and (
+            len(wheel_reorder) != 4 or set(wheel_reorder) != {0, 1, 2, 3}
+        ):
+            raise ValueError(f"wheel_reorder must be a 4-element permutation: {wheel_reorder!r}")
 
         self._plant_step_fn = plant_step_fn
         self._mode = mode
         self._gate = SafetyGate(limits if limits is not None else SafetyLimits())
         self._bus = bus
         self._trace_logger = trace_logger
+        self._wheel_reorder = wheel_reorder
         self._latest_state = ChassisState()
         self._latest_cmd = ControlCommand(mode=ControlMode.CLASSIC)
         self._has_cmd = False
@@ -150,4 +156,10 @@ class SimControlAdapter:
         ball, state = self._plant_step_fn(outcome.command, cur_ns)
         if state.stamp_ns == 0:
             state.stamp_ns = cur_ns
+        if self._wheel_reorder is not None:
+            i0, i1, i2, i3 = self._wheel_reorder
+            wa = state.wheel_angles
+            ws = state.wheel_speeds
+            state.wheel_angles = (wa[i0], wa[i1], wa[i2], wa[i3])
+            state.wheel_speeds = (ws[i0], ws[i1], ws[i2], ws[i3])
         return outcome, ball, state

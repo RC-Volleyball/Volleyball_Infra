@@ -300,12 +300,16 @@ class SafetyLimits:
     max_vy: float = 2.0
     max_wz: float = 3.0
     max_accel_xy: float = 4.0
+    max_accel_x: float = 0.0
+    max_accel_y: float = 0.0
     max_accel_wz: float = 8.0
     max_residual_ratio: float = 0.05
     command_timeout_ns: int = 200_000_000
+    residual_timeout_ns: int = 0
     state_timeout_ns: int = 200_000_000
     estop_required: bool = True
     residual_is_normalized: bool = False
+    reject_out_of_range_residual: bool = False
     min_arm_pitch_rad: float = -0.6
     max_arm_pitch_rad: float = 1.2
     min_arm_yaw_rad: float = -1.57
@@ -337,6 +341,10 @@ def _is_finite_limits(limits: SafetyLimits) -> bool:
         and limits.max_wz >= 0.0
         and math.isfinite(limits.max_accel_xy)
         and limits.max_accel_xy >= 0.0
+        and math.isfinite(limits.max_accel_x)
+        and limits.max_accel_x >= 0.0
+        and math.isfinite(limits.max_accel_y)
+        and limits.max_accel_y >= 0.0
         and math.isfinite(limits.max_accel_wz)
         and limits.max_accel_wz >= 0.0
         and math.isfinite(limits.max_residual_ratio)
@@ -461,6 +469,33 @@ class SafetyGate:
             reason=reason,
         )
 
+    def _clamp_xy_velocity(
+        self, vx: float, vy: float, clamped: bool
+    ) -> tuple[float, float, bool]:
+        if self._limits.max_vx <= 0.0 and vx != 0.0:
+            vx = 0.0
+            clamped = True
+        if self._limits.max_vy <= 0.0 and vy != 0.0:
+            vy = 0.0
+            clamped = True
+        if self._limits.max_vx > 0.0 and self._limits.max_vy > 0.0:
+            norm = math.hypot(vx / self._limits.max_vx, vy / self._limits.max_vy)
+            if norm > 1.0:
+                vx /= norm
+                vy /= norm
+                clamped = True
+        elif self._limits.max_vx > 0.0:
+            c = _clamp(vx, -self._limits.max_vx, self._limits.max_vx)
+            if c != vx:
+                vx = c
+                clamped = True
+        elif self._limits.max_vy > 0.0:
+            c = _clamp(vy, -self._limits.max_vy, self._limits.max_vy)
+            if c != vy:
+                vy = c
+                clamped = True
+        return vx, vy, clamped
+
     def step(
         self,
         cmd: ControlCommand,
@@ -521,7 +556,13 @@ class SafetyGate:
 
         active_cmd = cmd
         used_fallback = False
-        if not _is_fresh(cmd.stamp_ns, now_ns, self._limits.command_timeout_ns):
+        rejected_residual = False
+        cmd_timeout = (
+            self._limits.residual_timeout_ns
+            if cmd.mode == ControlMode.RL_RESIDUAL and self._limits.residual_timeout_ns > 0
+            else self._limits.command_timeout_ns
+        )
+        if not _is_fresh(cmd.stamp_ns, now_ns, cmd_timeout):
             if classic_fallback is not None:
                 if not _is_valid_command(classic_fallback):
                     return self._hard_stop(
@@ -579,24 +620,33 @@ class SafetyGate:
         target_vx = active_cmd.vx
         target_vy = active_cmd.vy
         target_wz = active_cmd.wz
+        effective_mode = active_cmd.mode
 
         if active_cmd.mode == ControlMode.RL_RESIDUAL:
             max_rvx = self._limits.max_residual_ratio * self._limits.max_vx
             max_rvy = self._limits.max_residual_ratio * self._limits.max_vy
             max_rwz = self._limits.max_residual_ratio * self._limits.max_wz
             if self._limits.residual_is_normalized:
-                nx = _clamp(active_cmd.residual_vx, -1.0, 1.0)
-                ny = _clamp(active_cmd.residual_vy, -1.0, 1.0)
-                nz = _clamp(active_cmd.residual_wz, -1.0, 1.0)
-                if (
-                    nx != active_cmd.residual_vx
-                    or ny != active_cmd.residual_vy
-                    or nz != active_cmd.residual_wz
+                if self._limits.reject_out_of_range_residual and (
+                    abs(active_cmd.residual_vx) > 1.0
+                    or abs(active_cmd.residual_vy) > 1.0
+                    or abs(active_cmd.residual_wz) > 1.0
                 ):
-                    clamped = True
-                rvx = nx * max_rvx
-                rvy = ny * max_rvy
-                rwz = nz * max_rwz
+                    effective_mode = ControlMode.CLASSIC
+                    rejected_residual = True
+                else:
+                    nx = _clamp(active_cmd.residual_vx, -1.0, 1.0)
+                    ny = _clamp(active_cmd.residual_vy, -1.0, 1.0)
+                    nz = _clamp(active_cmd.residual_wz, -1.0, 1.0)
+                    if (
+                        nx != active_cmd.residual_vx
+                        or ny != active_cmd.residual_vy
+                        or nz != active_cmd.residual_wz
+                    ):
+                        clamped = True
+                    rvx = nx * max_rvx
+                    rvy = ny * max_rvy
+                    rwz = nz * max_rwz
             else:
                 rvx = _clamp(active_cmd.residual_vx, -max_rvx, max_rvx)
                 rvy = _clamp(active_cmd.residual_vy, -max_rvy, max_rvy)
@@ -611,28 +661,7 @@ class SafetyGate:
             target_vy += rvy
             target_wz += rwz
 
-        if self._limits.max_vx <= 0.0 and target_vx != 0.0:
-            target_vx = 0.0
-            clamped = True
-        if self._limits.max_vy <= 0.0 and target_vy != 0.0:
-            target_vy = 0.0
-            clamped = True
-        if self._limits.max_vx > 0.0 and self._limits.max_vy > 0.0:
-            norm = math.hypot(target_vx / self._limits.max_vx, target_vy / self._limits.max_vy)
-            if norm > 1.0:
-                target_vx /= norm
-                target_vy /= norm
-                clamped = True
-        elif self._limits.max_vx > 0.0:
-            c = _clamp(target_vx, -self._limits.max_vx, self._limits.max_vx)
-            if c != target_vx:
-                target_vx = c
-                clamped = True
-        elif self._limits.max_vy > 0.0:
-            c = _clamp(target_vy, -self._limits.max_vy, self._limits.max_vy)
-            if c != target_vy:
-                target_vy = c
-                clamped = True
+        target_vx, target_vy, clamped = self._clamp_xy_velocity(target_vx, target_vy, clamped)
 
         clamped_wz = _clamp(target_wz, -self._limits.max_wz, self._limits.max_wz)
         if clamped_wz != target_wz:
@@ -654,15 +683,38 @@ class SafetyGate:
 
         if self._has_prev:
             dt = float(now_ns - self._prev_ns) * 1e-9 if now_ns > self._prev_ns else 0.0
-            max_dxy = self._limits.max_accel_xy * dt
-            dvx = target_vx - self._prev_vx
-            dvy = target_vy - self._prev_vy
-            dnorm = math.hypot(dvx, dvy)
-            if dnorm > max_dxy and dnorm > 0.0:
-                scale = max_dxy / dnorm
-                target_vx = self._prev_vx + dvx * scale
-                target_vy = self._prev_vy + dvy * scale
-                clamped = True
+            if self._limits.max_accel_x > 0.0 or self._limits.max_accel_y > 0.0:
+                ax = (
+                    self._limits.max_accel_x
+                    if self._limits.max_accel_x > 0.0
+                    else self._limits.max_accel_xy
+                )
+                ay = (
+                    self._limits.max_accel_y
+                    if self._limits.max_accel_y > 0.0
+                    else self._limits.max_accel_xy
+                )
+                max_dx = ax * dt
+                max_dy = ay * dt
+                dvx = target_vx - self._prev_vx
+                if abs(dvx) > max_dx:
+                    target_vx = self._prev_vx + _clamp(dvx, -max_dx, max_dx)
+                    clamped = True
+                dvy = target_vy - self._prev_vy
+                if abs(dvy) > max_dy:
+                    target_vy = self._prev_vy + _clamp(dvy, -max_dy, max_dy)
+                    clamped = True
+            else:
+                max_dxy = self._limits.max_accel_xy * dt
+                dvx = target_vx - self._prev_vx
+                dvy = target_vy - self._prev_vy
+                dnorm = math.hypot(dvx, dvy)
+                if dnorm > max_dxy and dnorm > 0.0:
+                    scale = max_dxy / dnorm
+                    target_vx = self._prev_vx + dvx * scale
+                    target_vy = self._prev_vy + dvy * scale
+                    clamped = True
+            target_vx, target_vy, clamped = self._clamp_xy_velocity(target_vx, target_vy, clamped)
             max_dwz = self._limits.max_accel_wz * dt
             dwz = target_wz - self._prev_wz
             if abs(dwz) > max_dwz:
@@ -704,7 +756,7 @@ class SafetyGate:
         self._prev_ns = now_ns
         self._has_prev = True
 
-        if used_fallback:
+        if used_fallback or rejected_residual:
             reason = SafetyReason.FALLBACK_TO_CLASSIC
         elif clamped:
             reason = SafetyReason.CLAMPED
@@ -715,7 +767,7 @@ class SafetyGate:
             command=ControlCommand(
                 stamp_ns=now_ns,
                 seq=active_cmd.seq,
-                mode=active_cmd.mode,
+                mode=effective_mode,
                 vx=target_vx,
                 vy=target_vy,
                 wz=target_wz,
@@ -726,7 +778,7 @@ class SafetyGate:
                 arm_yaw_rad=target_yaw,
                 strike_trigger=safe_strike,
             ),
-            clamped=clamped,
+            clamped=clamped or rejected_residual,
             timed_out=used_fallback,
             estopped=False,
             faulted=False,

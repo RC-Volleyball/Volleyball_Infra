@@ -10,6 +10,8 @@ bool is_finite_limits(const SafetyLimits& limits) noexcept {
     return std::isfinite(limits.max_vx) && limits.max_vx >= 0.0 && std::isfinite(limits.max_vy) &&
            limits.max_vy >= 0.0 && std::isfinite(limits.max_wz) && limits.max_wz >= 0.0 &&
            std::isfinite(limits.max_accel_xy) && limits.max_accel_xy >= 0.0 &&
+           std::isfinite(limits.max_accel_x) && limits.max_accel_x >= 0.0 &&
+           std::isfinite(limits.max_accel_y) && limits.max_accel_y >= 0.0 &&
            std::isfinite(limits.max_accel_wz) && limits.max_accel_wz >= 0.0 &&
            std::isfinite(limits.max_residual_ratio) && limits.max_residual_ratio >= 0.0 &&
            limits.max_residual_ratio <= 1.0 && limits.command_timeout_ns > 0U &&
@@ -160,8 +162,14 @@ SafetyOutcome SafetyGate::step(const ControlCommand& cmd, const ChassisState& st
 
     ControlCommand active_cmd = cmd;
     bool used_fallback = false;
+    bool rejected_residual = false;
 
-    if (!is_fresh(cmd.stamp_ns, now_ns, limits_.command_timeout_ns)) {
+    const uint64_t cmd_timeout =
+        (cmd.mode == ControlMode::kRlResidual && limits_.residual_timeout_ns > 0U)
+            ? limits_.residual_timeout_ns
+            : limits_.command_timeout_ns;
+
+    if (!is_fresh(cmd.stamp_ns, now_ns, cmd_timeout)) {
         if (classic_fallback != nullptr) {
             if (!is_valid_command(*classic_fallback)) {
                 return hard_stop(SafetyReason::kInvalidInput, false, false, true);
@@ -196,16 +204,26 @@ SafetyOutcome SafetyGate::step(const ControlCommand& cmd, const ChassisState& st
         const double max_rwz = limits_.max_residual_ratio * limits_.max_wz;
 
         if (limits_.residual_is_normalized) {
-            const double nx = std::clamp(active_cmd.residual_vx, -1.0, 1.0);
-            const double ny = std::clamp(active_cmd.residual_vy, -1.0, 1.0);
-            const double nz = std::clamp(active_cmd.residual_wz, -1.0, 1.0);
-            if (nx != active_cmd.residual_vx || ny != active_cmd.residual_vy ||
-                nz != active_cmd.residual_wz) {
-                clamped = true;
+            if (limits_.reject_out_of_range_residual &&
+                (std::abs(active_cmd.residual_vx) > 1.0 || std::abs(active_cmd.residual_vy) > 1.0 ||
+                 std::abs(active_cmd.residual_wz) > 1.0)) {
+                active_cmd.mode = ControlMode::kClassic;
+                active_cmd.residual_vx = 0.0;
+                active_cmd.residual_vy = 0.0;
+                active_cmd.residual_wz = 0.0;
+                rejected_residual = true;
+            } else {
+                const double nx = std::clamp(active_cmd.residual_vx, -1.0, 1.0);
+                const double ny = std::clamp(active_cmd.residual_vy, -1.0, 1.0);
+                const double nz = std::clamp(active_cmd.residual_wz, -1.0, 1.0);
+                if (nx != active_cmd.residual_vx || ny != active_cmd.residual_vy ||
+                    nz != active_cmd.residual_wz) {
+                    clamped = true;
+                }
+                rvx = nx * max_rvx;
+                rvy = ny * max_rvy;
+                rwz = nz * max_rwz;
             }
-            rvx = nx * max_rvx;
-            rvy = ny * max_rvy;
-            rwz = nz * max_rwz;
         } else {
             rvx = std::clamp(active_cmd.residual_vx, -max_rvx, max_rvx);
             rvy = std::clamp(active_cmd.residual_vy, -max_rvy, max_rvy);
@@ -237,16 +255,36 @@ SafetyOutcome SafetyGate::step(const ControlCommand& cmd, const ChassisState& st
 
     if (has_prev_) {
         const double dt = (now_ns > prev_ns_) ? static_cast<double>(now_ns - prev_ns_) * 1e-9 : 0.0;
-        const double max_dxy = limits_.max_accel_xy * dt;
-        const double dvx = target_vx - prev_vx_;
-        const double dvy = target_vy - prev_vy_;
-        const double dnorm = std::hypot(dvx, dvy);
-        if (dnorm > max_dxy && dnorm > 0.0) {
-            const double scale = max_dxy / dnorm;
-            target_vx = prev_vx_ + dvx * scale;
-            target_vy = prev_vy_ + dvy * scale;
-            clamped = true;
+        if (limits_.max_accel_x > 0.0 || limits_.max_accel_y > 0.0) {
+            const double ax =
+                (limits_.max_accel_x > 0.0) ? limits_.max_accel_x : limits_.max_accel_xy;
+            const double ay =
+                (limits_.max_accel_y > 0.0) ? limits_.max_accel_y : limits_.max_accel_xy;
+            const double max_dx = ax * dt;
+            const double max_dy = ay * dt;
+            const double dvx = target_vx - prev_vx_;
+            if (std::abs(dvx) > max_dx) {
+                target_vx = prev_vx_ + std::clamp(dvx, -max_dx, max_dx);
+                clamped = true;
+            }
+            const double dvy = target_vy - prev_vy_;
+            if (std::abs(dvy) > max_dy) {
+                target_vy = prev_vy_ + std::clamp(dvy, -max_dy, max_dy);
+                clamped = true;
+            }
+        } else {
+            const double max_dxy = limits_.max_accel_xy * dt;
+            const double dvx = target_vx - prev_vx_;
+            const double dvy = target_vy - prev_vy_;
+            const double dnorm = std::hypot(dvx, dvy);
+            if (dnorm > max_dxy && dnorm > 0.0) {
+                const double scale = max_dxy / dnorm;
+                target_vx = prev_vx_ + dvx * scale;
+                target_vy = prev_vy_ + dvy * scale;
+                clamped = true;
+            }
         }
+        clamp_xy_velocity(target_vx, target_vy, limits_.max_vx, limits_.max_vy, clamped);
         const double max_dwz = limits_.max_accel_wz * dt;
         const double dwz = target_wz - prev_wz_;
         if (std::abs(dwz) > max_dwz) {
@@ -302,9 +340,9 @@ SafetyOutcome SafetyGate::step(const ControlCommand& cmd, const ChassisState& st
     outcome.command.arm_yaw_rad = target_yaw;
     outcome.command.strike_trigger = safe_strike;
 
-    outcome.clamped = clamped;
+    outcome.clamped = clamped || rejected_residual;
     outcome.timed_out = used_fallback;
-    if (used_fallback) {
+    if (used_fallback || rejected_residual) {
         outcome.reason = SafetyReason::kFallbackToClassic;
     } else if (clamped) {
         outcome.reason = SafetyReason::kClamped;

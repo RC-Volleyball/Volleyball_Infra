@@ -147,12 +147,16 @@ struct SafetyLimits {
     double max_vy{2.0};
     double max_wz{3.0};
     double max_accel_xy{4.0};
+    double max_accel_x{0.0};
+    double max_accel_y{0.0};
     double max_accel_wz{8.0};
     double max_residual_ratio{0.05};
     uint64_t command_timeout_ns{200000000ULL};
+    uint64_t residual_timeout_ns{0ULL};
     uint64_t state_timeout_ns{200000000ULL};
     bool estop_required{true};
     bool residual_is_normalized{false};
+    bool reject_out_of_range_residual{false};
     double min_arm_pitch_rad{-0.6};
     double max_arm_pitch_rad{1.2};
     double min_arm_yaw_rad{-1.57};

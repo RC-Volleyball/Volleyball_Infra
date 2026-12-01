@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -130,11 +131,12 @@ class RealChassisAdapter:
         # Fail-closed G0 limit gate matching USB2CAN_motor policy.
         if config.stamp_mode not in ("auto", "convert", "passthrough"):
             raise ValueError(f"Unsupported stamp_mode: {config.stamp_mode!r}")
+        has_xy_accel = lim.max_accel_xy > 0.0 or (lim.max_accel_x > 0.0 and lim.max_accel_y > 0.0)
         if (
             lim.max_vx <= 0.0
             or lim.max_vy <= 0.0
             or lim.max_wz <= 0.0
-            or lim.max_accel_xy <= 0.0
+            or not has_xy_accel
             or lim.max_accel_wz <= 0.0
             or lim.state_timeout_ns <= 0
             or config.estop_heartbeat_timeout_ns <= 0
@@ -203,3 +205,49 @@ class RealChassisAdapter:
             normalized_residual_xyz=norm_res,
             estop_heartbeat_fresh=hb_fresh,
         )
+
+    def step_split(
+        self,
+        classic_xyz: tuple[float, float, float],
+        classic_stamp_ns: int,
+        residual_xyz: tuple[float, float, float] | None,
+        residual_stamp_ns: int,
+        chassis_msg: Any,
+        *,
+        now_ns: int,
+        seq: int = 0,
+    ) -> RealCommandOutput:
+        """Arbitrate separate classic and RL residual streams under the 4-watchdog contract."""
+        lim = self._config.limits
+        classic_cmd = ControlCommand(
+            stamp_ns=classic_stamp_ns,
+            seq=seq,
+            mode=ControlMode.CLASSIC,
+            vx=float(classic_xyz[0]),
+            vy=float(classic_xyz[1]),
+            wz=float(classic_xyz[2]),
+        )
+        classic_delta = (
+            now_ns - classic_stamp_ns
+            if now_ns >= classic_stamp_ns
+            else classic_stamp_ns - now_ns
+        )
+        classic_ok = not (classic_stamp_ns == 0 and now_ns > 0) and (
+            classic_delta <= lim.command_timeout_ns
+        )
+        if not classic_ok or residual_xyz is None:
+            return self.step(classic_cmd, chassis_msg, now_ns=now_ns)
+        if not all(math.isfinite(float(v)) for v in residual_xyz):
+            return self.step(classic_cmd, chassis_msg, now_ns=now_ns)
+        rl_cmd = ControlCommand(
+            stamp_ns=residual_stamp_ns,
+            seq=seq,
+            mode=ControlMode.RL_RESIDUAL,
+            vx=float(classic_xyz[0]),
+            vy=float(classic_xyz[1]),
+            wz=float(classic_xyz[2]),
+            residual_vx=float(residual_xyz[0]),
+            residual_vy=float(residual_xyz[1]),
+            residual_wz=float(residual_xyz[2]),
+        )
+        return self.step(rl_cmd, chassis_msg, now_ns=now_ns, classic_fallback=classic_cmd)
