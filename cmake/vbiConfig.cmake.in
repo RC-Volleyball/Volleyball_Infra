@@ -1,8 +1,14 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+set(_vbi_saved_prefix_path "${CMAKE_PREFIX_PATH}")
+if(NOT "${PACKAGE_PREFIX_DIR}" IN_LIST CMAKE_PREFIX_PATH)
+    list(PREPEND CMAKE_PREFIX_PATH "${PACKAGE_PREFIX_DIR}")
+endif()
 find_dependency(Threads)
 find_dependency(iceoryx2-cxx 0.10 CONFIG)
+set(CMAKE_PREFIX_PATH "${_vbi_saved_prefix_path}")
+unset(_vbi_saved_prefix_path)
 
 include("${CMAKE_CURRENT_LIST_DIR}/vbiTargets.cmake")
 

@@ -44,7 +44,17 @@ def _find_control_c_library() -> Path:
         raise FileNotFoundError(f"VBI_CONTROL_C_LIB does not exist: {env_path}")
 
     candidates: list[Path] = []
+    sdk_prefix = os.environ.get("VBI_SDK_PREFIX")
+    if sdk_prefix:
+        candidates.append(Path(sdk_prefix) / "lib" / "libvbi_control_c.so")
+
     here = Path(__file__).resolve()
+    if len(here.parents) > 3:
+        candidates.append(here.parents[3] / "libvbi_control_c.so")
+    if len(here.parents) > 4:
+        candidates.append(here.parents[4] / "lib" / "libvbi_control_c.so")
+    candidates.append(Path("/opt/vbi/lib/libvbi_control_c.so"))
+
     cwd = Path.cwd().resolve()
     for anchor in (here, cwd):
         for root in (anchor, *anchor.parents):

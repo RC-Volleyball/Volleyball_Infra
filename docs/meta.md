@@ -1,6 +1,9 @@
 # `vbi::meta` — Wire Header & Native iceoryx2 Helpers
 
-`vbi::meta` is a C++17 header-only library ([CMakeLists.txt](../libs/vbi_meta/CMakeLists.txt)) providing the shared 64-byte sample user header, clock/hash utilities, and thin `iceoryx2-cxx` helpers without wrapping `Node`, `Publisher`, or `Subscriber`.
+`libs/vbi_meta` ([CMakeLists.txt](../libs/vbi_meta/CMakeLists.txt)) exposes two header-only targets without wrapping `Node`, `Publisher`, or `Subscriber`:
+
+- `vbi::meta_core`: 64-byte `MsgHeader`, monotonic/boottime clocks, and FNV-1a hashing with **zero `iceoryx2` dependency** (linked by `vbi::trace` and pure algorithm callers).
+- `vbi::meta`: depends on `vbi::meta_core` + `iox2_meta.hpp` + `iceoryx2-cxx` for SHM attribute tags and POD helpers.
 
 ## 64-Byte `MsgHeader` (`vbi/meta.hpp`)
 

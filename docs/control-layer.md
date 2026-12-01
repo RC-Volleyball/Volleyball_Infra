@@ -23,13 +23,13 @@ Both RL simulation and real swerve chassis deployment share `SafetyGate::step(cm
 2. **Fault latch & E-stop**: `state.fault_flags != 0` latches zero velocity (`SafetyReason::kFaultLatched`) until `SafetyGate::reset()`. `state.estop_active` (`estop_required=true`) or `ControlMode::kEstop` forces zero velocity (`kEstopActive`).
 3. **Command & state watchdogs**: Stale `state.stamp_ns` (`state_timeout_ns > 0`) stops with `kStateTimeout`; stale `cmd.stamp_ns` (`command_timeout_ns`) stops unless a fresh `classic_fallback` applies (`kFallbackToClassic`).
 4. **Bounded RL residual (`kRlResidual`)**: Residual `(vx, vy, wz)` is clamped to `±max_residual_ratio * max_v` (or normalized `[-1, 1]` scaled when `residual_is_normalized=true`) and added to classic commands.
-5. **Velocity, accel & strike limits**: Elliptic XY clamp `(max_vx, max_vy)`, `±max_wz`, step accel slew (`max_accel_xy/wz * dt`), arm pitch/yaw angle+rate clamps, and `strike_cooldown_ns` gating.
+5. **Velocity, accel & strike limits**: Elliptic XY clamp `(max_vx, max_vy)`, `±max_wz`, step accel slew (isotropic `max_accel_xy` or axis-wise `max_accel_x`/`max_accel_y` plus `max_accel_wz`, followed by velocity ellipse re-projection), arm pitch/yaw angle+rate clamps, `strike_cooldown_ns`, plus `residual_timeout_ns` and `reject_out_of_range_residual`.
 
 ## Python SHM (`vbi.ipc`) & Deployment Adapters (`vbi.adapters`)
 
-- `libvbi_control_c.so` (`vbi::control_c`) + `python/vbi/ipc.py` (`IpcNode`, `ControlBus`) expose zero-copy C++ `iceoryx2` SHM and Perfetto hooks directly to Python 3.10+.
-- `SimControlAdapter`: runs MuJoCo (`examples/rl_control_loop/mujoco_sim_adapter.py`) or custom plants in lockstep or `ControlBus` SIL.
-- `RealChassisAdapter`: fail-closed `USB2CAN_motor` G0 limits + triple watchdog (`/chassis_state`, `/cmd_vel`, `/emergency_stop` heartbeat) with `stamp_mode="auto"` `REALTIME -> BOOTTIME` conversion.
+- `libvbi_control_c.so` (`vbi::control_c` / `vbi::ipc_c`) + `python/vbi/ipc.py` (`IpcNode`, `ControlBus`) expose zero-copy C++ `iceoryx2` SHM and Perfetto hooks directly to Python 3.10+.
+- `SimControlAdapter(..., wheel_reorder=...)`: runs MuJoCo (`examples/rl_control_loop/mujoco_sim_adapter.py`) or custom plants with optional 4-wheel index remapping in lockstep or `ControlBus` SIL.
+- `RealChassisAdapter`: fail-closed `USB2CAN_motor` G0 limits, split-phase `step_split(...)` watchdog checks (`/chassis_state`, `/cmd_vel`, `/emergency_stop` heartbeat), and `stamp_mode="auto"` `REALTIME -> BOOTTIME` conversion.
 
 ## Running the 2-Process RL Loop Demos
 

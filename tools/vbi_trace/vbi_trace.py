@@ -36,15 +36,23 @@ def find_sql_dir() -> Path:
 
 
 def find_tool(name: str, tools_dir: Path | None = None) -> Path:
-    """Auto-discover Perfetto tool binary via --tools-dir, env, PATH, or build/m1-tools/bin."""
+    """Auto-discover Perfetto tool binary via --tools-dir, env, SDK prefix, or build cache."""
     search_dirs: list[Path] = []
     if tools_dir is not None:
         search_dirs.append(tools_dir)
     env_dir = os.environ.get("VBI_PERFETTO_TOOLS_DIR")
     if env_dir:
         search_dirs.append(Path(env_dir))
+    sdk_prefix = os.environ.get("VBI_SDK_PREFIX")
+    if sdk_prefix:
+        search_dirs.append(Path(sdk_prefix) / "libexec" / "vbi")
 
-    for base in (Path(__file__).resolve(), Path.cwd().resolve()):
+    here = Path(__file__).resolve()
+    if len(here.parents) > 3:
+        search_dirs.append(here.parents[3] / "libexec" / "vbi")
+    search_dirs.append(Path("/opt/vbi/libexec/vbi"))
+
+    for base in (here, Path.cwd().resolve()):
         for parent in (base, *base.parents):
             candidate = parent / "build" / "m1-tools" / "bin"
             if candidate.is_dir() and candidate not in search_dirs:

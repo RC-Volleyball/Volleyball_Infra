@@ -8,11 +8,11 @@ Instead of wrapping `iceoryx2` inside an opaque topic manager, every module uses
 
 | Component | Targets / Binaries | Role |
 | :--- | :--- | :--- |
-| `libs/vbi_meta` | `vbi::meta` | 64 B `MsgHeader`, FNV-1a, boottime clock, `iox2` attribute & POD helpers |
+| `libs/vbi_meta` | `vbi::meta_core`, `vbi::meta` | 64 B `MsgHeader`, FNV-1a, boottime clock (`meta_core`), plus `iox2` POD helpers (`meta`) |
 | `libs/vbi_mcap` | `vbi::mcap` | Chunked MCAP v0 (`ZSTD` optional, CRC-32, indexes), YAML profile parser |
 | `libs/vbi_cdr` | `vbi::cdr` | Strict `CDR_LE` codec and ROS 2 `.msg` schema registry (`schemas/`) |
 | `libs/vbi_trace` | `vbi::trace` | Non-blocking Perfetto trace ring (`VBI_ENABLE_TRACING=ON\|OFF`) |
-| `libs/vbi_control` | `vbi::control`, `vbi::control_c` | POD wire types, deterministic `SafetyGate`, `ControlBus`, C ABI `.so` |
+| `libs/vbi_control` | `vbi::control`, `vbi::control_c`, `vbi::ipc_c` | POD wire types, deterministic `SafetyGate`, `ControlBus`, C ABI `.so` |
 | `python/vbi/` | `meta`, `trace`, `control`, `ipc`, `adapters` | Binary parity codecs, SHM bindings, `SimControlAdapter`, `RealChassisAdapter` |
 | `schemas/ros2_pkgs/` | `volleyball_interfaces`, `motor_control_ros2` | `ament_cmake` ROS 2 message packages for `colcon build` |
 | `tools/vbi_bag` | `vbi-bag` | `record` (continuous / `SIGUSR1` event window), `info`, `play`, `export-*` |
@@ -53,7 +53,7 @@ python3 -m unittest discover -s tests/control_diag -p "test_*.py" -v
 - `vbi-trace`: capture `.pftrace`, query latency flows, and render HTML (`docs/trace.md`).
 - `vbi-bridge-sim` / `vbi-bridge`: route CDR topics between `iceoryx2` and ROS 2 (`docs/ros-bridge.md`).
 - `vbi-sys` / `vbi-diag`: publish `/sys/stats` and inspect SHM/topics/nodes (`docs/diag.md`).
-- `find_package(vbi CONFIG REQUIRED)` (after `cmake --install`) exports `vbi::meta`, `vbi::mcap`, `vbi::cdr`, `vbi::trace`, `vbi::control`, and `vbi::control_c`.
+- Install via `dpkg -i vbi-sdk_2.2.0_amd64.deb` + `source /opt/vbi/setup.bash`, or `cmake --install` + `find_package(vbi CONFIG REQUIRED)` (`vbi::meta_core`, `vbi::meta`, `vbi::mcap`, `vbi::cdr`, `vbi::trace`, `vbi::control`, `vbi::control_c`, `vbi::ipc_c`).
 
 ## Documentation
 
@@ -63,3 +63,4 @@ python3 -m unittest discover -s tests/control_diag -p "test_*.py" -v
 - [ROS 2 / CDR Bridge (`vbi::cdr`, `vbi-bridge`)](docs/ros-bridge.md)
 - [RL Control Loop & Safety Gate (`vbi::control`)](docs/control-layer.md)
 - [Host Telemetry & Native Diagnostics (`vbi-sys`, `vbi-diag`)](docs/diag.md)
+- [SDK & Debian Packaging (`vbi-sdk`)](docs/sdk-packaging.md)
