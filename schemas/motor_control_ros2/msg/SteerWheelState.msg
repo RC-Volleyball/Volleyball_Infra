@@ -1,0 +1,16 @@
+string steer_motor_name
+float64 steer_angle
+float64 steer_angle_target
+string drive_motor_name
+float64 drive_velocity
+float64 drive_velocity_target
+bool steer_online
+bool drive_online
+bool steer_saturated
+bool drive_saturated
+bool steer_fault
+bool drive_fault
+int16 steer_current
+int16 drive_current
+uint8 steer_temperature
+uint8 drive_temperature
