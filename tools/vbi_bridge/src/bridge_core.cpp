@@ -89,6 +89,71 @@ bool parse_u64_scalar(std::string_view raw, uint64_t& out) noexcept {
     }
 }
 
+bool parse_bool_scalar(std::string_view raw, bool& out) noexcept {
+    std::string text;
+    if (!unquote_scalar(raw, text) || text.empty()) {
+        return false;
+    }
+    if (text == "true" || text == "True" || text == "1") {
+        out = true;
+        return true;
+    }
+    if (text == "false" || text == "False" || text == "0") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool is_ident_segment(std::string_view seg) noexcept {
+    if (seg.empty()) {
+        return false;
+    }
+    for (const char ch : seg) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (std::isalnum(uch) == 0 && ch != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string normalize_route_type(std::string_view raw_type, bool raw_cdr) {
+    if (!raw_cdr) {
+        const std::string_view canonical = vbi::cdr::normalize_type_name(raw_type);
+        if (canonical.empty() || !vbi::cdr::is_supported_type(canonical)) {
+            return {};
+        }
+        return std::string(canonical);
+    }
+    const std::string_view built_in = vbi::cdr::normalize_type_name(raw_type);
+    if (!built_in.empty()) {
+        return std::string(built_in);
+    }
+    const std::size_t first = raw_type.find('/');
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    const std::string_view pkg = raw_type.substr(0U, first);
+    const std::string_view rest = raw_type.substr(first + 1U);
+    if (!is_ident_segment(pkg)) {
+        return {};
+    }
+    const std::size_t second = rest.find('/');
+    if (second == std::string_view::npos) {
+        if (!is_ident_segment(rest)) {
+            return {};
+        }
+        return std::string(pkg) + "/msg/" + std::string(rest);
+    }
+    const std::string_view iface = rest.substr(0U, second);
+    const std::string_view name = rest.substr(second + 1U);
+    if (iface != "msg" || !is_ident_segment(name)) {
+        return {};
+    }
+    return std::string(pkg) + "/msg/" + std::string(name);
+}
+
 struct PendingRoute {
     std::string iox2_topic;
     std::string ros2_topic;
@@ -100,6 +165,8 @@ struct PendingRoute {
     std::string iox2_root;
     uint64_t subscriber_buffer_size{16U};
     uint64_t initial_max_slice_len{4096U};
+    bool raw_cdr{false};
+    bool has_header{false};
 };
 
 bool apply_route_kv(PendingRoute& route, std::string_view key, std::string_view val,
@@ -170,6 +237,20 @@ bool apply_route_kv(PendingRoute& route, std::string_view key, std::string_view 
         }
         return true;
     }
+    if (key == "raw_cdr") {
+        if (!parse_bool_scalar(val, route.raw_cdr)) {
+            err = "invalid raw_cdr boolean";
+            return false;
+        }
+        return true;
+    }
+    if (key == "has_header") {
+        if (!parse_bool_scalar(val, route.has_header)) {
+            err = "invalid has_header boolean";
+            return false;
+        }
+        return true;
+    }
     err = "unknown route key '" + std::string(key) + "'";
     return false;
 }
@@ -188,9 +269,11 @@ bool finalize_route(const PendingRoute& pending, const std::string& default_root
         err = "route missing type";
         return false;
     }
-    const std::string_view canonical_type = vbi::cdr::normalize_type_name(pending.type);
-    if (canonical_type.empty() || !vbi::cdr::is_supported_type(canonical_type)) {
-        err = "unsupported ROS 2 message type '" + pending.type + "'";
+    const std::string canonical_type = normalize_route_type(pending.type, pending.raw_cdr);
+    if (canonical_type.empty()) {
+        err = (pending.raw_cdr ? "invalid ROS 2 message type '"
+                               : "unsupported ROS 2 message type '") +
+              pending.type + "'";
         return false;
     }
     if (!pending.has_direction) {
@@ -213,13 +296,15 @@ bool finalize_route(const PendingRoute& pending, const std::string& default_root
     }
     out.iox2_topic = pending.iox2_topic;
     out.ros2_topic = pending.ros2_topic;
-    out.type = std::string(canonical_type);
+    out.type = canonical_type;
     out.direction = *parsed_dir;
     out.qos = qos_profile;
     out.qos_depth = pending.qos_depth;
     out.iox2_root = pending.iox2_root.empty() ? default_root : pending.iox2_root;
     out.subscriber_buffer_size = pending.subscriber_buffer_size;
     out.initial_max_slice_len = pending.initial_max_slice_len;
+    out.raw_cdr = pending.raw_cdr;
+    out.has_header = pending.has_header;
     return true;
 }
 
@@ -496,9 +581,61 @@ ConfigParseResult load_bridge_config_file(const std::string& path) {
     return parse_bridge_config(oss.str());
 }
 
+namespace {
+
+bool validate_and_read_ros2_stamp(std::string_view canonical, bool raw_cdr, bool raw_has_header,
+                                  const uint8_t* cdr_data, std::size_t cdr_size,
+                                  StampMode stamp_mode, uint64_t& sensor_ts_ns, std::string& err) {
+    if (cdr_data == nullptr || cdr_size < vbi::cdr::kEncapsulationSize ||
+        cdr_size > static_cast<std::size_t>(std::numeric_limits<uint32_t>::max())) {
+        err = "invalid ROS 2 CDR payload size";
+        return false;
+    }
+    if (raw_cdr) {
+        if (!vbi::cdr::CdrReader(cdr_data, cdr_size).valid()) {
+            err = "malformed raw XCDR1 encapsulation header";
+            return false;
+        }
+        if (raw_has_header) {
+            const auto stamp = vbi::cdr::read_raw_cdr_header_stamp(cdr_data, cdr_size);
+            if (!stamp.has_value()) {
+                err = "failed to read raw ROS header.stamp";
+                return false;
+            }
+            sensor_ts_ns = ros_time_to_ns(*stamp);
+            if (stamp_mode == StampMode::Convert) {
+                sensor_ts_ns = vbi::realtime_to_boottime_ns(sensor_ts_ns);
+            }
+        } else {
+            sensor_ts_ns = 0U;
+        }
+        return true;
+    }
+
+    if (!vbi::cdr::validate_cdr_message(canonical, cdr_data, cdr_size)) {
+        err = "malformed or truncated ROS 2 CDR payload";
+        return false;
+    }
+    sensor_ts_ns = 0U;
+    if (vbi::cdr::type_has_header(canonical)) {
+        const auto stamp = vbi::cdr::read_cdr_header_stamp(canonical, cdr_data, cdr_size);
+        if (!stamp.has_value()) {
+            err = "failed to read ROS header.stamp";
+            return false;
+        }
+        sensor_ts_ns = ros_time_to_ns(*stamp);
+        if (stamp_mode == StampMode::Convert) {
+            sensor_ts_ns = vbi::realtime_to_boottime_ns(sensor_ts_ns);
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 Iox2ToRos2Result convert_iox2_to_ros2(std::string_view ros_type, const vbi::MsgHeader& iox_hdr,
                                       const uint8_t* payload, std::size_t payload_size,
-                                      StampMode stamp_mode) {
+                                      StampMode stamp_mode, bool raw_cdr, bool raw_has_header) {
     Iox2ToRos2Result res;
     if (!vbi::valid_header(iox_hdr)) {
         res.error = "invalid MsgHeader magic or version";
@@ -517,12 +654,17 @@ Iox2ToRos2Result convert_iox2_to_ros2(std::string_view ros_type, const vbi::MsgH
                                            ? static_cast<std::size_t>(iox_hdr.payload_bytes)
                                            : payload_size;
 
-    const std::string_view canonical = vbi::cdr::normalize_type_name(ros_type);
-    if (canonical.empty() || !vbi::cdr::is_supported_type(canonical)) {
-        res.error = "unsupported ROS 2 message type";
+    const std::string canonical = normalize_route_type(ros_type, raw_cdr);
+    if (canonical.empty()) {
+        res.error = raw_cdr ? "invalid ROS 2 message type" : "unsupported ROS 2 message type";
         return res;
     }
-    if (!vbi::cdr::validate_cdr_message(canonical, payload, effective_size)) {
+    if (raw_cdr) {
+        if (!vbi::cdr::CdrReader(payload, effective_size).valid()) {
+            res.error = "malformed raw XCDR1 encapsulation header";
+            return res;
+        }
+    } else if (!vbi::cdr::validate_cdr_message(canonical, payload, effective_size)) {
         res.error = "malformed or truncated CDR message payload";
         return res;
     }
@@ -533,7 +675,8 @@ Iox2ToRos2Result convert_iox2_to_ros2(std::string_view ros_type, const vbi::MsgH
     const uint64_t effective_ts_ns =
         (stamp_mode == StampMode::Convert) ? vbi::boottime_to_realtime_ns(raw_ts_ns) : raw_ts_ns;
 
-    if (vbi::cdr::type_has_header(canonical)) {
+    const bool patch_header = raw_cdr ? raw_has_header : vbi::cdr::type_has_header(canonical);
+    if (patch_header) {
         if (effective_ts_ns != 0U) {
             vbi::cdr::Time stamp{};
             if (!stamp_ns_to_ros_time(effective_ts_ns, stamp)) {
@@ -541,16 +684,23 @@ Iox2ToRos2Result convert_iox2_to_ros2(std::string_view ros_type, const vbi::MsgH
                 res.cdr_bytes.clear();
                 return res;
             }
-            if (!vbi::cdr::write_cdr_header_stamp(canonical, res.cdr_bytes.data(),
-                                                  res.cdr_bytes.size(), stamp)) {
+            const bool write_ok =
+                raw_cdr ? vbi::cdr::write_raw_cdr_header_stamp(res.cdr_bytes.data(),
+                                                               res.cdr_bytes.size(), stamp)
+                        : vbi::cdr::write_cdr_header_stamp(canonical, res.cdr_bytes.data(),
+                                                           res.cdr_bytes.size(), stamp);
+            if (!write_ok) {
                 res.error = "failed to write ROS header.stamp";
                 res.cdr_bytes.clear();
                 return res;
             }
             res.preserved_stamp_ns = effective_ts_ns;
         } else {
-            const auto existing = vbi::cdr::read_cdr_header_stamp(canonical, res.cdr_bytes.data(),
-                                                                  res.cdr_bytes.size());
+            const auto existing =
+                raw_cdr ? vbi::cdr::read_raw_cdr_header_stamp(res.cdr_bytes.data(),
+                                                              res.cdr_bytes.size())
+                        : vbi::cdr::read_cdr_header_stamp(canonical, res.cdr_bytes.data(),
+                                                          res.cdr_bytes.size());
             res.preserved_stamp_ns = existing.has_value() ? ros_time_to_ns(*existing) : 0U;
         }
     } else {
@@ -563,34 +713,18 @@ Iox2ToRos2Result convert_iox2_to_ros2(std::string_view ros_type, const vbi::MsgH
 
 Ros2ToIox2Result convert_ros2_to_iox2(std::string_view ros_type, const uint8_t* cdr_data,
                                       std::size_t cdr_size, uint64_t seq, uint64_t source_hash,
-                                      uint64_t trace_id_hint, StampMode stamp_mode) {
+                                      uint64_t trace_id_hint, StampMode stamp_mode, bool raw_cdr,
+                                      bool raw_has_header) {
     Ros2ToIox2Result res;
-    const std::string_view canonical = vbi::cdr::normalize_type_name(ros_type);
-    if (canonical.empty() || !vbi::cdr::is_supported_type(canonical)) {
-        res.error = "unsupported ROS 2 message type";
+    const std::string canonical = normalize_route_type(ros_type, raw_cdr);
+    if (canonical.empty()) {
+        res.error = raw_cdr ? "invalid ROS 2 message type" : "unsupported ROS 2 message type";
         return res;
     }
-    if (cdr_data == nullptr || cdr_size < vbi::cdr::kEncapsulationSize ||
-        cdr_size > static_cast<std::size_t>(std::numeric_limits<uint32_t>::max())) {
-        res.error = "invalid ROS 2 CDR payload size";
-        return res;
-    }
-    if (!vbi::cdr::validate_cdr_message(canonical, cdr_data, cdr_size)) {
-        res.error = "malformed or truncated ROS 2 CDR payload";
-        return res;
-    }
-
     uint64_t sensor_ts_ns = 0U;
-    if (vbi::cdr::type_has_header(canonical)) {
-        const auto stamp = vbi::cdr::read_cdr_header_stamp(canonical, cdr_data, cdr_size);
-        if (!stamp.has_value()) {
-            res.error = "failed to read ROS header.stamp";
-            return res;
-        }
-        sensor_ts_ns = ros_time_to_ns(*stamp);
-        if (stamp_mode == StampMode::Convert) {
-            sensor_ts_ns = vbi::realtime_to_boottime_ns(sensor_ts_ns);
-        }
+    if (!validate_and_read_ros2_stamp(canonical, raw_cdr, raw_has_header, cdr_data, cdr_size,
+                                      stamp_mode, sensor_ts_ns, res.error)) {
+        return res;
     }
 
     vbi::MsgHeader hdr{};
@@ -656,12 +790,13 @@ std::unique_ptr<BridgeCore> BridgeCore::create(BridgeConfig config, Ros2PublishF
 
     for (std::size_t i = 0U; i < impl->config.routes.size(); ++i) {
         auto& route = impl->config.routes[i];
-        const std::string_view canonical = vbi::cdr::normalize_type_name(route.type);
-        if (canonical.empty() || !vbi::cdr::is_supported_type(canonical)) {
-            return set_err("unsupported message type on route[" + std::to_string(i) +
+        const std::string canonical = normalize_route_type(route.type, route.raw_cdr);
+        if (canonical.empty()) {
+            return set_err((route.raw_cdr ? "invalid" : "unsupported") +
+                           std::string(" message type on route[") + std::to_string(i) +
                            "]: " + route.type);
         }
-        route.type = std::string(canonical);
+        route.type = canonical;
         if (route.iox2_root.empty() && !impl->config.iox2_root.empty()) {
             route.iox2_root = impl->config.iox2_root;
         }
@@ -764,9 +899,9 @@ std::size_t BridgeCore::poll_iox2() {
             VBI_TRACE_SCOPE("vbi.ros", "bridge_iox2_to_ros2", hdr.trace_id);
 
             const auto payload = sample.payload();
-            auto converted =
-                convert_iox2_to_ros2(state.route.type, hdr, payload.data(),
-                                     payload.number_of_bytes(), impl_->config.stamp_mode);
+            auto converted = convert_iox2_to_ros2(
+                state.route.type, hdr, payload.data(), payload.number_of_bytes(),
+                impl_->config.stamp_mode, state.route.raw_cdr, state.route.has_header);
             if (!converted.ok) {
                 impl_->dropped_invalid.fetch_add(1U, std::memory_order_relaxed);
                 continue;
@@ -795,24 +930,13 @@ bool BridgeCore::on_ros2_message(std::size_t route_index, const uint8_t* cdr_dat
     }
     impl_->ros2_rx.fetch_add(1U, std::memory_order_relaxed);
 
-    if (cdr_data == nullptr || cdr_size < vbi::cdr::kEncapsulationSize ||
-        cdr_size > static_cast<std::size_t>(std::numeric_limits<uint32_t>::max()) ||
-        !vbi::cdr::validate_cdr_message(state.route.type, cdr_data, cdr_size)) {
+    uint64_t sensor_ts_ns = 0U;
+    std::string stamp_err;
+    if (!validate_and_read_ros2_stamp(state.route.type, state.route.raw_cdr, state.route.has_header,
+                                      cdr_data, cdr_size, impl_->config.stamp_mode, sensor_ts_ns,
+                                      stamp_err)) {
         impl_->dropped_invalid.fetch_add(1U, std::memory_order_relaxed);
         return false;
-    }
-
-    uint64_t sensor_ts_ns = 0U;
-    if (vbi::cdr::type_has_header(state.route.type)) {
-        const auto stamp = vbi::cdr::read_cdr_header_stamp(state.route.type, cdr_data, cdr_size);
-        if (!stamp.has_value()) {
-            impl_->dropped_invalid.fetch_add(1U, std::memory_order_relaxed);
-            return false;
-        }
-        sensor_ts_ns = ros_time_to_ns(*stamp);
-        if (impl_->config.stamp_mode == StampMode::Convert) {
-            sensor_ts_ns = vbi::realtime_to_boottime_ns(sensor_ts_ns);
-        }
     }
 
     const uint64_t seq = state.tx_seq.fetch_add(1U, std::memory_order_relaxed) + 1U;

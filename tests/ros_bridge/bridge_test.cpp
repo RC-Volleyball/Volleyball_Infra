@@ -523,4 +523,65 @@ TEST(BridgeQosTest, FakeRclcppEnforcesBestEffortVsReliableCompatibility) {
     EXPECT_EQ(best_effort_rx, 1U);
 }
 
+TEST(BridgeRawCdrTest, SupportsUnknownMessageTypesWithOptionalHeaderConversion) {
+    const char* yaml = R"(
+stamp_mode: convert
+routes:
+  - iox2_topic: /imu/data
+    ros2_topic: /imu/data
+    type: sensor_msgs/Imu
+    direction: both
+    raw_cdr: true
+    has_header: true
+  - iox2_topic: /flag/raw
+    ros2_topic: /flag/raw
+    type: custom_msgs/msg/CustomFlag
+    direction: ros2_to_iox2
+    raw_cdr: true
+    has_header: false
+)";
+    const auto parsed = parse_bridge_config(yaml);
+    ASSERT_TRUE(parsed) << parsed.error;
+    ASSERT_EQ(parsed.config->routes.size(), 2U);
+    EXPECT_EQ(parsed.config->routes[0].type, "sensor_msgs/msg/Imu");
+    EXPECT_TRUE(parsed.config->routes[0].raw_cdr);
+    EXPECT_TRUE(parsed.config->routes[0].has_header);
+    EXPECT_EQ(parsed.config->routes[1].type, "custom_msgs/msg/CustomFlag");
+    EXPECT_TRUE(parsed.config->routes[1].raw_cdr);
+    EXPECT_FALSE(parsed.config->routes[1].has_header);
+
+    vbi::cdr::CdrWriter w;
+    ASSERT_TRUE(vbi::cdr::encode(w, vbi::cdr::Header{vbi::cdr::Time{0, 0U}, "imu"}));
+    w.write_f64(1.25);
+    const auto imu_bytes = w.take();
+
+    vbi::MsgHeader hdr{};
+    hdr.seq = 1U;
+    hdr.sensor_ts_ns = vbi::now_boottime_ns();
+    hdr.pub_ts_ns = hdr.sensor_ts_ns;
+    hdr.payload_bytes = static_cast<uint32_t>(imu_bytes.size());
+
+    const auto to_ros = convert_iox2_to_ros2("sensor_msgs/msg/Imu", hdr, imu_bytes.data(),
+                                             imu_bytes.size(), StampMode::Convert, true, true);
+    ASSERT_TRUE(to_ros.ok) << to_ros.error;
+    EXPECT_GE(to_ros.preserved_stamp_ns, 1000000000000000000ULL);
+
+    const auto to_iox =
+        convert_ros2_to_iox2("sensor_msgs/msg/Imu", to_ros.cdr_bytes.data(),
+                             to_ros.cdr_bytes.size(), 2U, 42U, 0U, StampMode::Convert, true, true);
+    ASSERT_TRUE(to_iox.ok) << to_iox.error;
+    EXPECT_LT(to_iox.header.sensor_ts_ns, 1000000000000000000ULL);
+
+    // Headerless raw_cdr passthrough
+    vbi::cdr::CdrWriter fw;
+    fw.write_u32(0x12345678U);
+    const auto flag_bytes = fw.take();
+    const auto raw_flag =
+        convert_ros2_to_iox2("custom_msgs/msg/CustomFlag", flag_bytes.data(), flag_bytes.size(), 3U,
+                             99U, 0U, StampMode::Convert, true, false);
+    ASSERT_TRUE(raw_flag.ok) << raw_flag.error;
+    EXPECT_EQ(raw_flag.header.sensor_ts_ns, 0U);
+    EXPECT_EQ(raw_flag.cdr_bytes, flag_bytes);
+}
+
 } // namespace

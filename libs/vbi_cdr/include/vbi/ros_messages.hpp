@@ -22,6 +22,30 @@ struct Header {
     std::string frame_id;
 };
 
+struct Bool {
+    static constexpr const char* kTypeName = "std_msgs/msg/Bool";
+
+    bool data{false};
+};
+
+struct MultiArrayDimension {
+    std::string label;
+    uint32_t size{0U};
+    uint32_t stride{0U};
+};
+
+struct MultiArrayLayout {
+    std::vector<MultiArrayDimension> dim;
+    uint32_t data_offset{0U};
+};
+
+struct Float32MultiArray {
+    static constexpr const char* kTypeName = "std_msgs/msg/Float32MultiArray";
+
+    MultiArrayLayout layout{};
+    std::vector<float> data;
+};
+
 struct Vector3 {
     double x{0.0};
     double y{0.0};
@@ -167,6 +191,14 @@ bool operator==(const Time& lhs, const Time& rhs) noexcept;
 bool operator!=(const Time& lhs, const Time& rhs) noexcept;
 bool operator==(const Header& lhs, const Header& rhs) noexcept;
 bool operator!=(const Header& lhs, const Header& rhs) noexcept;
+bool operator==(const Bool& lhs, const Bool& rhs) noexcept;
+bool operator!=(const Bool& lhs, const Bool& rhs) noexcept;
+bool operator==(const MultiArrayDimension& lhs, const MultiArrayDimension& rhs) noexcept;
+bool operator!=(const MultiArrayDimension& lhs, const MultiArrayDimension& rhs) noexcept;
+bool operator==(const MultiArrayLayout& lhs, const MultiArrayLayout& rhs) noexcept;
+bool operator!=(const MultiArrayLayout& lhs, const MultiArrayLayout& rhs) noexcept;
+bool operator==(const Float32MultiArray& lhs, const Float32MultiArray& rhs) noexcept;
+bool operator!=(const Float32MultiArray& lhs, const Float32MultiArray& rhs) noexcept;
 bool operator==(const Vector3& lhs, const Vector3& rhs) noexcept;
 bool operator!=(const Vector3& lhs, const Vector3& rhs) noexcept;
 bool operator==(const Point& lhs, const Point& rhs) noexcept;
@@ -200,6 +232,18 @@ bool decode(CdrReader& r, Time& msg);
 
 bool encode(CdrWriter& w, const Header& msg);
 bool decode(CdrReader& r, Header& msg);
+
+bool encode(CdrWriter& w, const Bool& msg);
+bool decode(CdrReader& r, Bool& msg);
+
+bool encode(CdrWriter& w, const MultiArrayDimension& msg);
+bool decode(CdrReader& r, MultiArrayDimension& msg);
+
+bool encode(CdrWriter& w, const MultiArrayLayout& msg);
+bool decode(CdrReader& r, MultiArrayLayout& msg);
+
+bool encode(CdrWriter& w, const Float32MultiArray& msg);
+bool decode(CdrReader& r, Float32MultiArray& msg);
 
 bool encode(CdrWriter& w, const Vector3& msg);
 bool decode(CdrReader& r, Vector3& msg);
@@ -267,7 +311,7 @@ template <typename Msg>
 }
 
 // Type registry, schema text lookup, and O(1) header-stamp helpers for bridging.
-[[nodiscard]] const std::array<std::string_view, 6>& supported_message_types() noexcept;
+[[nodiscard]] const std::array<std::string_view, 8>& supported_message_types() noexcept;
 [[nodiscard]] std::string_view normalize_type_name(std::string_view type_name) noexcept;
 [[nodiscard]] bool is_supported_type(std::string_view type_name) noexcept;
 [[nodiscard]] bool type_has_header(std::string_view type_name) noexcept;
@@ -284,5 +328,13 @@ read_cdr_header_stamp(std::string_view type_name, const uint8_t* data, std::size
 /// Patch header.stamp (bytes 4..11) in-place on a CDR-encoded message with std_msgs/Header.
 [[nodiscard]] bool write_cdr_header_stamp(std::string_view type_name, uint8_t* data,
                                           std::size_t size, const Time& stamp) noexcept;
+
+/// Read header.stamp from an arbitrary XCDR1 LE payload whose first field is std_msgs/Header.
+[[nodiscard]] std::optional<Time> read_raw_cdr_header_stamp(const uint8_t* data,
+                                                            std::size_t size) noexcept;
+
+/// Patch header.stamp (bytes 4..11) in-place on an arbitrary XCDR1 LE payload with std_msgs/Header.
+[[nodiscard]] bool write_raw_cdr_header_stamp(uint8_t* data, std::size_t size,
+                                              const Time& stamp) noexcept;
 
 } // namespace vbi::cdr

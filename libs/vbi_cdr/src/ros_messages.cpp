@@ -35,6 +35,34 @@ inline constexpr const char* kSchemaHeader =
     "int32 sec\n"
     "uint32 nanosec\n";
 
+inline constexpr const char* kSchemaBool = "bool data\n";
+
+inline constexpr const char* kSchemaMultiArrayDimension = "string label\n"
+                                                          "uint32 size\n"
+                                                          "uint32 stride\n";
+
+inline constexpr const char* kSchemaMultiArrayLayout =
+    "MultiArrayDimension[] dim\n"
+    "uint32 data_offset\n"
+    "================================================================================\n"
+    "MSG: std_msgs/MultiArrayDimension\n"
+    "string label\n"
+    "uint32 size\n"
+    "uint32 stride\n";
+
+inline constexpr const char* kSchemaFloat32MultiArray =
+    "MultiArrayLayout layout\n"
+    "float32[] data\n"
+    "================================================================================\n"
+    "MSG: std_msgs/MultiArrayLayout\n"
+    "MultiArrayDimension[] dim\n"
+    "uint32 data_offset\n"
+    "================================================================================\n"
+    "MSG: std_msgs/MultiArrayDimension\n"
+    "string label\n"
+    "uint32 size\n"
+    "uint32 stride\n";
+
 inline constexpr const char* kSchemaVector3 = "float64 x\n"
                                               "float64 y\n"
                                               "float64 z\n";
@@ -310,6 +338,30 @@ bool operator==(const Header& lhs, const Header& rhs) noexcept {
 }
 bool operator!=(const Header& lhs, const Header& rhs) noexcept { return !(lhs == rhs); }
 
+bool operator==(const Bool& lhs, const Bool& rhs) noexcept { return lhs.data == rhs.data; }
+bool operator!=(const Bool& lhs, const Bool& rhs) noexcept { return !(lhs == rhs); }
+
+bool operator==(const MultiArrayDimension& lhs, const MultiArrayDimension& rhs) noexcept {
+    return lhs.label == rhs.label && lhs.size == rhs.size && lhs.stride == rhs.stride;
+}
+bool operator!=(const MultiArrayDimension& lhs, const MultiArrayDimension& rhs) noexcept {
+    return !(lhs == rhs);
+}
+
+bool operator==(const MultiArrayLayout& lhs, const MultiArrayLayout& rhs) noexcept {
+    return lhs.dim == rhs.dim && lhs.data_offset == rhs.data_offset;
+}
+bool operator!=(const MultiArrayLayout& lhs, const MultiArrayLayout& rhs) noexcept {
+    return !(lhs == rhs);
+}
+
+bool operator==(const Float32MultiArray& lhs, const Float32MultiArray& rhs) noexcept {
+    return lhs.layout == rhs.layout && lhs.data == rhs.data;
+}
+bool operator!=(const Float32MultiArray& lhs, const Float32MultiArray& rhs) noexcept {
+    return !(lhs == rhs);
+}
+
 bool operator==(const Vector3& lhs, const Vector3& rhs) noexcept {
     return lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z;
 }
@@ -440,6 +492,54 @@ bool encode(CdrWriter& w, const Header& msg) {
 
 bool decode(CdrReader& r, Header& msg) {
     return decode(r, msg.stamp) && r.read_string(msg.frame_id);
+}
+
+bool encode(CdrWriter& w, const Bool& msg) {
+    w.write_bool(msg.data);
+    return true;
+}
+
+bool decode(CdrReader& r, Bool& msg) { return r.read_bool(msg.data); }
+
+bool encode(CdrWriter& w, const MultiArrayDimension& msg) {
+    if (!w.write_string(msg.label)) {
+        return false;
+    }
+    w.write_u32(msg.size);
+    w.write_u32(msg.stride);
+    return true;
+}
+
+bool decode(CdrReader& r, MultiArrayDimension& msg) {
+    return r.read_string(msg.label) && r.read_u32(msg.size) && r.read_u32(msg.stride);
+}
+
+bool encode(CdrWriter& w, const MultiArrayLayout& msg) {
+    bool elem_ok = true;
+    const bool seq_ok = w.write_sequence(msg.dim, [&](CdrWriter& cw, const MultiArrayDimension& d) {
+        if (!encode(cw, d)) {
+            elem_ok = false;
+        }
+    });
+    if (!seq_ok || !elem_ok) {
+        return false;
+    }
+    w.write_u32(msg.data_offset);
+    return true;
+}
+
+bool decode(CdrReader& r, MultiArrayLayout& msg) {
+    return r.read_sequence(msg.dim, 12U, [](CdrReader& cr, MultiArrayDimension& d) {
+        return decode(cr, d);
+    }) && r.read_u32(msg.data_offset);
+}
+
+bool encode(CdrWriter& w, const Float32MultiArray& msg) {
+    return encode(w, msg.layout) && w.write_sequence(msg.data, write_f32_elem);
+}
+
+bool decode(CdrReader& r, Float32MultiArray& msg) {
+    return decode(r, msg.layout) && r.read_sequence(msg.data, 4U, read_f32_elem);
 }
 
 bool encode(CdrWriter& w, const Vector3& msg) {
@@ -668,15 +768,30 @@ bool decode(CdrReader& r, ChassisState& msg) {
 
 // Schema registry and bridge helpers
 
-const std::array<std::string_view, 6>& supported_message_types() noexcept {
-    static constexpr std::array<std::string_view, 6> kTypes{
+const std::array<std::string_view, 8>& supported_message_types() noexcept {
+    static constexpr std::array<std::string_view, 8> kTypes{
         Twist::kTypeName, PoseStamped::kTypeName,       Odometry::kTypeName,
         Image::kTypeName, NxBallObservation::kTypeName, ChassisState::kTypeName,
+        Bool::kTypeName,  Float32MultiArray::kTypeName,
     };
     return kTypes;
 }
 
 std::string_view normalize_type_name(std::string_view type_name) noexcept {
+    if (type_name == "std_msgs/msg/Bool" || type_name == "std_msgs/Bool") {
+        return Bool::kTypeName;
+    }
+    if (type_name == "std_msgs/msg/MultiArrayDimension" ||
+        type_name == "std_msgs/MultiArrayDimension") {
+        return "std_msgs/msg/MultiArrayDimension";
+    }
+    if (type_name == "std_msgs/msg/MultiArrayLayout" || type_name == "std_msgs/MultiArrayLayout") {
+        return "std_msgs/msg/MultiArrayLayout";
+    }
+    if (type_name == "std_msgs/msg/Float32MultiArray" ||
+        type_name == "std_msgs/Float32MultiArray") {
+        return Float32MultiArray::kTypeName;
+    }
     if (type_name == "geometry_msgs/msg/Twist" || type_name == "geometry_msgs/Twist") {
         return Twist::kTypeName;
     }
@@ -762,6 +877,14 @@ std::optional<std::string_view> schema_text(std::string_view type_name) noexcept
     }
     if (canonical == ChassisState::kTypeName)
         return std::string_view(kSchemaChassisState);
+    if (canonical == Bool::kTypeName)
+        return std::string_view(kSchemaBool);
+    if (canonical == "std_msgs/msg/MultiArrayDimension")
+        return std::string_view(kSchemaMultiArrayDimension);
+    if (canonical == "std_msgs/msg/MultiArrayLayout")
+        return std::string_view(kSchemaMultiArrayLayout);
+    if (canonical == Float32MultiArray::kTypeName)
+        return std::string_view(kSchemaFloat32MultiArray);
     if (canonical == "builtin_interfaces/msg/Time")
         return std::string_view(kSchemaTime);
     if (canonical == "std_msgs/msg/Header")
@@ -820,6 +943,14 @@ bool validate_cdr_message(std::string_view type_name, const uint8_t* data,
             ChassisState msg{};
             return decode(reader, msg);
         }
+        if (canonical == Bool::kTypeName) {
+            Bool msg{};
+            return decode(reader, msg);
+        }
+        if (canonical == Float32MultiArray::kTypeName) {
+            Float32MultiArray msg{};
+            return decode(reader, msg);
+        }
     } catch (...) {
         return false;
     }
@@ -842,17 +973,9 @@ std::optional<Time> read_cdr_header_stamp(std::string_view type_name, const uint
     return stamp;
 }
 
-bool write_cdr_header_stamp(std::string_view type_name, uint8_t* data, std::size_t size,
-                            const Time& stamp) noexcept {
-    if (!type_has_header(type_name) || data == nullptr || size < 12U) {
-        return false;
-    }
-    CdrReader reader(data, size);
-    if (!reader.valid()) {
-        return false;
-    }
-    // std_msgs/Header begins immediately at payload offset 0 (byte offset 4):
-    // int32 sec [4..7], uint32 nanosec [8..11].
+namespace {
+
+void patch_stamp_bytes(uint8_t* data, const Time& stamp) noexcept {
     uint32_t sec_bits = 0U;
     std::memcpy(&sec_bits, &stamp.sec, sizeof(sec_bits));
     data[4] = static_cast<uint8_t>(sec_bits & 0xFFU);
@@ -864,6 +987,53 @@ bool write_cdr_header_stamp(std::string_view type_name, uint8_t* data, std::size
     data[9] = static_cast<uint8_t>((stamp.nanosec >> 8U) & 0xFFU);
     data[10] = static_cast<uint8_t>((stamp.nanosec >> 16U) & 0xFFU);
     data[11] = static_cast<uint8_t>((stamp.nanosec >> 24U) & 0xFFU);
+}
+
+} // namespace
+
+bool write_cdr_header_stamp(std::string_view type_name, uint8_t* data, std::size_t size,
+                            const Time& stamp) noexcept {
+    if (!type_has_header(type_name) || data == nullptr || size < 12U) {
+        return false;
+    }
+    CdrReader reader(data, size);
+    if (!reader.valid()) {
+        return false;
+    }
+    // std_msgs/Header begins immediately at payload offset 0 (byte offset 4):
+    // int32 sec [4..7], uint32 nanosec [8..11].
+    patch_stamp_bytes(data, stamp);
+    return true;
+}
+
+std::optional<Time> read_raw_cdr_header_stamp(const uint8_t* data, std::size_t size) noexcept {
+    if (data == nullptr || size < 12U) {
+        return std::nullopt;
+    }
+    CdrReader reader(data, size);
+    if (!reader.valid()) {
+        return std::nullopt;
+    }
+    Time stamp{};
+    if (!decode(reader, stamp) || !reader.skip_string()) {
+        return std::nullopt;
+    }
+    return stamp;
+}
+
+bool write_raw_cdr_header_stamp(uint8_t* data, std::size_t size, const Time& stamp) noexcept {
+    if (data == nullptr || size < 12U) {
+        return false;
+    }
+    CdrReader reader(data, size);
+    if (!reader.valid()) {
+        return false;
+    }
+    Time unused_stamp{};
+    if (!decode(reader, unused_stamp) || !reader.skip_string()) {
+        return false;
+    }
+    patch_stamp_bytes(data, stamp);
     return true;
 }
 

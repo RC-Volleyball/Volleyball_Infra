@@ -407,4 +407,39 @@ TEST(CdrTest, SchemaRegistryAndMsgFilesMatch) {
     }
 }
 
+TEST(CdrTest, BoolFloat32MultiArrayAndRawHeaderHelpers) {
+    Bool b_in{true};
+    const auto b_raw = serialize(b_in);
+    ASSERT_EQ(b_raw.size(), 5U);
+    EXPECT_TRUE(validate_cdr_message(Bool::kTypeName, b_raw.data(), b_raw.size()));
+    const auto b_out = deserialize<Bool>(b_raw);
+    ASSERT_TRUE(b_out.has_value());
+    EXPECT_EQ(*b_out, b_in);
+
+    Float32MultiArray arr_in;
+    arr_in.layout.dim.push_back(MultiArrayDimension{"axis0", 3U, 3U});
+    arr_in.layout.data_offset = 1U;
+    arr_in.data = {0.25F, -0.5F, 0.75F};
+    auto arr_raw = serialize(arr_in);
+    EXPECT_TRUE(validate_cdr_message(Float32MultiArray::kTypeName, arr_raw.data(), arr_raw.size()));
+    const auto arr_out = deserialize<Float32MultiArray>(arr_raw);
+    ASSERT_TRUE(arr_out.has_value());
+    EXPECT_EQ(*arr_out, arr_in);
+
+    // Raw header helper on arbitrary message beginning with std_msgs/Header
+    CdrWriter rw;
+    ASSERT_TRUE(encode(rw, Header{Time{12, 345U}, "imu_link"}));
+    rw.write_f64(9.81);
+    auto arbitrary = rw.take();
+    const auto raw_stamp = read_raw_cdr_header_stamp(arbitrary.data(), arbitrary.size());
+    ASSERT_TRUE(raw_stamp.has_value());
+    EXPECT_EQ(raw_stamp->sec, 12);
+    EXPECT_EQ(raw_stamp->nanosec, 345U);
+    ASSERT_TRUE(write_raw_cdr_header_stamp(arbitrary.data(), arbitrary.size(), Time{99, 777U}));
+    const auto patched = read_raw_cdr_header_stamp(arbitrary.data(), arbitrary.size());
+    ASSERT_TRUE(patched.has_value());
+    EXPECT_EQ(patched->sec, 99);
+    EXPECT_EQ(patched->nanosec, 777U);
+}
+
 } // namespace
