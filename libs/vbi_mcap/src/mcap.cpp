@@ -9,6 +9,10 @@
 #include <system_error>
 #include <unistd.h>
 
+#if defined(VBI_MCAP_HAVE_ZSTD) && VBI_MCAP_HAVE_ZSTD
+#include <zstd.h>
+#endif
+
 namespace vbi::mcap {
 namespace {
 
@@ -237,6 +241,18 @@ class ByteReader {
         return true;
     }
 
+    bool read_u64_slice(const uint8_t*& ptr, std::size_t& slice_len) noexcept {
+        uint64_t blen = 0U;
+        if (!read_u64(blen) || blen > remaining() ||
+            blen > static_cast<uint64_t>(std::numeric_limits<std::size_t>::max())) {
+            return false;
+        }
+        slice_len = static_cast<std::size_t>(blen);
+        ptr = data_ + pos_;
+        pos_ += slice_len;
+        return true;
+    }
+
     bool skip(std::size_t n) noexcept {
         if (remaining() < n) {
             return false;
@@ -276,13 +292,51 @@ Status encode_statistics(const Statistics& st, std::vector<uint8_t>& body) {
     body.clear();
     append_u64(body, st.message_count);
     append_u16(body, st.schema_count);
-    append_u16(body, st.channel_count);
+    append_u32(body, st.channel_count);
     append_u32(body, st.attachment_count);
     append_u32(body, st.metadata_count);
+    append_u32(body, st.chunk_count);
     append_u64(body, st.message_start_time);
     append_u64(body, st.message_end_time);
     if (!append_u16_u64_map(body, st.channel_message_counts)) {
         return Status::Error("statistics channel map exceeds uint32 length");
+    }
+    return Status::Ok();
+}
+
+Status encode_chunk_index(const ChunkIndex& ci, std::vector<uint8_t>& body) {
+    body.clear();
+    append_u64(body, ci.message_start_time);
+    append_u64(body, ci.message_end_time);
+    append_u64(body, ci.chunk_start_offset);
+    append_u64(body, ci.chunk_length);
+    if (!append_u16_u64_map(body, ci.message_index_offsets)) {
+        return Status::Error("chunk_index message_index_offsets exceeds uint32 length");
+    }
+    append_u64(body, ci.message_index_length);
+    if (!append_string(body, ci.compression)) {
+        return Status::Error("chunk_index compression exceeds uint32 length");
+    }
+    append_u64(body, ci.compressed_size);
+    append_u64(body, ci.uncompressed_size);
+    return Status::Ok();
+}
+
+Status encode_message_index(uint16_t channel_id,
+                            std::vector<std::pair<uint64_t, uint64_t>>& entries,
+                            std::vector<uint8_t>& body) {
+    body.clear();
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    const std::size_t arr_bytes = entries.size() * 16U;
+    if (arr_bytes > std::numeric_limits<uint32_t>::max()) {
+        return Status::Error("message_index records exceed uint32 length");
+    }
+    append_u16(body, channel_id);
+    append_u32(body, static_cast<uint32_t>(arr_bytes));
+    for (const auto& kv : entries) {
+        append_u64(body, kv.first);
+        append_u64(body, kv.second);
     }
     return Status::Ok();
 }
@@ -341,11 +395,73 @@ Status decode_message(const uint8_t* data, std::size_t len, Message& out) {
 Status decode_statistics(const uint8_t* data, std::size_t len, Statistics& out) {
     ByteReader r(data, len);
     if (!r.read_u64(out.message_count) || !r.read_u16(out.schema_count) ||
-        !r.read_u16(out.channel_count) || !r.read_u32(out.attachment_count) ||
-        !r.read_u32(out.metadata_count) || !r.read_u64(out.message_start_time) ||
-        !r.read_u64(out.message_end_time) || !r.read_u16_u64_map(out.channel_message_counts) ||
-        r.remaining() != 0U) {
+        !r.read_u32(out.channel_count) || !r.read_u32(out.attachment_count) ||
+        !r.read_u32(out.metadata_count) || !r.read_u32(out.chunk_count) ||
+        !r.read_u64(out.message_start_time) || !r.read_u64(out.message_end_time) ||
+        !r.read_u16_u64_map(out.channel_message_counts) || r.remaining() != 0U) {
         return Status::Error("malformed Statistics record");
+    }
+    return Status::Ok();
+}
+
+Status decode_chunk_index(const uint8_t* data, std::size_t len, ChunkIndex& out) {
+    ByteReader r(data, len);
+    if (!r.read_u64(out.message_start_time) || !r.read_u64(out.message_end_time) ||
+        !r.read_u64(out.chunk_start_offset) || !r.read_u64(out.chunk_length) ||
+        !r.read_u16_u64_map(out.message_index_offsets) || !r.read_u64(out.message_index_length) ||
+        !r.read_string(out.compression) || !r.read_u64(out.compressed_size) ||
+        !r.read_u64(out.uncompressed_size) || r.remaining() != 0U) {
+        return Status::Error("malformed ChunkIndex record");
+    }
+    return Status::Ok();
+}
+
+Status decompress_and_verify_chunk(const uint8_t* body, std::size_t body_len,
+                                   std::vector<uint8_t>& out_records) {
+    ByteReader r(body, body_len);
+    uint64_t start_t = 0U;
+    uint64_t end_t = 0U;
+    uint64_t uncomp_size = 0U;
+    uint32_t uncomp_crc = 0U;
+    std::string compression;
+    const uint8_t* comp_ptr = nullptr;
+    std::size_t comp_len = 0U;
+    if (!r.read_u64(start_t) || !r.read_u64(end_t) || !r.read_u64(uncomp_size) ||
+        !r.read_u32(uncomp_crc) || !r.read_string(compression) ||
+        !r.read_u64_slice(comp_ptr, comp_len) || r.remaining() != 0U) {
+        return Status::Error("malformed Chunk record");
+    }
+    (void)start_t;
+    (void)end_t;
+
+    if (uncomp_size > 512ULL * 1024ULL * 1024ULL) {
+        return Status::Error("Chunk uncompressed_size exceeds 512 MiB safety limit");
+    }
+
+    if (compression.empty() || compression == "none") {
+        if (comp_len != uncomp_size) {
+            return Status::Error("Chunk uncompressed_size mismatch");
+        }
+        out_records.assign(comp_ptr, comp_ptr + comp_len);
+    } else if (compression == "zstd") {
+#if defined(VBI_MCAP_HAVE_ZSTD) && VBI_MCAP_HAVE_ZSTD
+        out_records.resize(static_cast<std::size_t>(uncomp_size));
+        if (uncomp_size > 0U || comp_len > 0U) {
+            const std::size_t dres =
+                ZSTD_decompress(out_records.data(), out_records.size(), comp_ptr, comp_len);
+            if (ZSTD_isError(dres) || dres != uncomp_size) {
+                return Status::Error("Chunk zstd decompression failed or size mismatch");
+            }
+        }
+#else
+        return Status::Error("zstd chunk compression not supported (built without libzstd)");
+#endif
+    } else {
+        return Status::Error("compressed chunks are not supported: " + compression);
+    }
+
+    if (uncomp_crc != 0U && crc32(out_records.data(), out_records.size()) != uncomp_crc) {
+        return Status::Error("Chunk uncompressed CRC-32 mismatch");
     }
     return Status::Ok();
 }
@@ -579,6 +695,14 @@ void Writer::cleanup_open_handle() noexcept {
     }
 }
 
+void Writer::reset_chunk_state() noexcept {
+    chunk_buf_.clear();
+    chunk_msg_offsets_.clear();
+    chunk_has_messages_ = false;
+    chunk_start_time_ = 0U;
+    chunk_end_time_ = 0U;
+}
+
 void Writer::abort() noexcept {
     const bool remove_partial = (file_ != nullptr) && opts_.atomic_partial && !write_path_.empty();
     cleanup_open_handle();
@@ -587,11 +711,123 @@ void Writer::abort() noexcept {
         std::filesystem::remove(write_path_, ec);
     }
     pos_ = 0U;
+    resolved_compression_.clear();
     schemas_.clear();
     channels_.clear();
     schema_order_.clear();
     channel_order_.clear();
+    chunk_indexes_.clear();
+    reset_chunk_state();
     stats_ = Statistics{};
+}
+
+void Writer::append_record_to_chunk(RecordOpcode opcode, const std::vector<uint8_t>& body) {
+    uint8_t hdr[9];
+    hdr[0] = static_cast<uint8_t>(opcode);
+    encode_u64(hdr + 1, static_cast<uint64_t>(body.size()));
+    chunk_buf_.insert(chunk_buf_.end(), hdr, hdr + sizeof(hdr));
+    chunk_buf_.insert(chunk_buf_.end(), body.begin(), body.end());
+}
+
+Status Writer::flush_chunk() {
+    if (file_ == nullptr) {
+        return Status::Error("writer is not open");
+    }
+    if (chunk_buf_.empty()) {
+        return Status::Ok();
+    }
+
+    const uint64_t start_t = chunk_has_messages_ ? chunk_start_time_ : 0U;
+    const uint64_t end_t = chunk_has_messages_ ? chunk_end_time_ : 0U;
+    const uint64_t uncomp_size = static_cast<uint64_t>(chunk_buf_.size());
+    const uint32_t uncomp_crc =
+        opts_.compute_data_crc ? crc32(chunk_buf_.data(), chunk_buf_.size()) : 0U;
+
+    const uint8_t* rec_ptr = chunk_buf_.data();
+    std::size_t rec_len = chunk_buf_.size();
+    std::vector<uint8_t> compressed_buf;
+
+#if defined(VBI_MCAP_HAVE_ZSTD) && VBI_MCAP_HAVE_ZSTD
+    if (resolved_compression_ == "zstd") {
+        const std::size_t bound = ZSTD_compressBound(chunk_buf_.size());
+        if (ZSTD_isError(bound)) {
+            return Status::Error("zstd compress bound failed");
+        }
+        compressed_buf.resize(bound);
+        const std::size_t csize = ZSTD_compress(compressed_buf.data(), compressed_buf.size(),
+                                                chunk_buf_.data(), chunk_buf_.size(), 1);
+        if (ZSTD_isError(csize)) {
+            return Status::Error(std::string("zstd compression failed: ") +
+                                 ZSTD_getErrorName(csize));
+        }
+        compressed_buf.resize(csize);
+        rec_ptr = compressed_buf.data();
+        rec_len = compressed_buf.size();
+    }
+#endif
+
+    std::vector<uint8_t> chunk_prefix;
+    append_u64(chunk_prefix, start_t);
+    append_u64(chunk_prefix, end_t);
+    append_u64(chunk_prefix, uncomp_size);
+    append_u32(chunk_prefix, uncomp_crc);
+    if (!append_string(chunk_prefix, resolved_compression_)) {
+        return Status::Error("chunk compression name exceeds uint32 length");
+    }
+    append_u64(chunk_prefix, static_cast<uint64_t>(rec_len));
+
+    const uint64_t chunk_start_offset = pos_;
+    uint8_t rec_hdr[9];
+    rec_hdr[0] = static_cast<uint8_t>(RecordOpcode::kChunk);
+    encode_u64(rec_hdr + 1, static_cast<uint64_t>(chunk_prefix.size() + rec_len));
+    Status st = write_raw(rec_hdr, sizeof(rec_hdr), true, false);
+    if (!st) {
+        return st;
+    }
+    st = write_raw(chunk_prefix.data(), chunk_prefix.size(), true, false);
+    if (!st) {
+        return st;
+    }
+    st = write_raw(rec_ptr, rec_len, true, false);
+    if (!st) {
+        return st;
+    }
+    const uint64_t chunk_length = pos_ - chunk_start_offset;
+
+    const uint64_t msg_idx_start = pos_;
+    std::map<uint16_t, uint64_t> msg_idx_offsets;
+    std::vector<uint8_t> idx_body;
+    for (auto& kv : chunk_msg_offsets_) {
+        if (kv.second.empty()) {
+            continue;
+        }
+        msg_idx_offsets[kv.first] = pos_;
+        st = encode_message_index(kv.first, kv.second, idx_body);
+        if (!st) {
+            return st;
+        }
+        st = write_record(RecordOpcode::kMessageIndex, idx_body, true, false);
+        if (!st) {
+            return st;
+        }
+    }
+    const uint64_t msg_idx_len = pos_ - msg_idx_start;
+
+    ChunkIndex ci;
+    ci.message_start_time = start_t;
+    ci.message_end_time = end_t;
+    ci.chunk_start_offset = chunk_start_offset;
+    ci.chunk_length = chunk_length;
+    ci.message_index_offsets = std::move(msg_idx_offsets);
+    ci.message_index_length = msg_idx_len;
+    ci.compression = resolved_compression_;
+    ci.compressed_size = static_cast<uint64_t>(rec_len);
+    ci.uncompressed_size = uncomp_size;
+    chunk_indexes_.push_back(std::move(ci));
+    ++stats_.chunk_count;
+
+    reset_chunk_state();
+    return Status::Ok();
 }
 
 Status Writer::write_raw(const uint8_t* data, std::size_t len, bool update_data_crc,
@@ -639,6 +875,28 @@ Status Writer::write_message_record(uint16_t channel_id, uint32_t sequence, uint
     encode_u32(hdr + 11, sequence);
     encode_u64(hdr + 15, log_time);
     encode_u64(hdr + 23, publish_time);
+
+    if (opts_.use_chunks) {
+        const uint64_t rel_offset = static_cast<uint64_t>(chunk_buf_.size());
+        chunk_buf_.insert(chunk_buf_.end(), hdr, hdr + sizeof(hdr));
+        if (size > 0U) {
+            chunk_buf_.insert(chunk_buf_.end(), data, data + size);
+        }
+        chunk_msg_offsets_[channel_id].emplace_back(log_time, rel_offset);
+        if (!chunk_has_messages_) {
+            chunk_has_messages_ = true;
+            chunk_start_time_ = log_time;
+            chunk_end_time_ = log_time;
+        } else {
+            chunk_start_time_ = std::min(chunk_start_time_, log_time);
+            chunk_end_time_ = std::max(chunk_end_time_, log_time);
+        }
+        if (opts_.chunk_size_bytes > 0U && chunk_buf_.size() >= opts_.chunk_size_bytes) {
+            return flush_chunk();
+        }
+        return Status::Ok();
+    }
+
     Status st = write_raw(hdr, sizeof(hdr), true, false);
     if (!st) {
         return st;
@@ -652,6 +910,24 @@ Status Writer::open(const std::filesystem::path& path, const WriterOptions& opts
     }
     if (path.empty()) {
         return Status::Error("output path cannot be empty");
+    }
+
+    if (opts.compression == "auto") {
+#if defined(VBI_MCAP_HAVE_ZSTD) && VBI_MCAP_HAVE_ZSTD
+        resolved_compression_ = "zstd";
+#else
+        resolved_compression_.clear();
+#endif
+    } else if (opts.compression == "none" || opts.compression.empty()) {
+        resolved_compression_.clear();
+    } else if (opts.compression == "zstd") {
+#if defined(VBI_MCAP_HAVE_ZSTD) && VBI_MCAP_HAVE_ZSTD
+        resolved_compression_ = "zstd";
+#else
+        return Status::Error("zstd compression requested but vbi_mcap built without libzstd");
+#endif
+    } else {
+        return Status::Error("unsupported MCAP compression mode: " + opts.compression);
     }
 
     opts_ = opts;
@@ -684,9 +960,12 @@ Status Writer::open(const std::filesystem::path& path, const WriterOptions& opts
     channels_.clear();
     schema_order_.clear();
     channel_order_.clear();
+    chunk_indexes_.clear();
+    reset_chunk_state();
     stats_ = Statistics{};
 
-    Status st = write_raw(kMagic.data(), kMagic.size(), false, false);
+    // Leading MCAP magic is part of data_section_crc per MCAP v0 spec.
+    Status st = write_raw(kMagic.data(), kMagic.size(), true, false);
     if (!st) {
         abort();
         return st;
@@ -729,9 +1008,13 @@ Status Writer::add_schema(Schema& schema) {
     if (!st) {
         return st;
     }
-    st = write_record(RecordOpcode::kSchema, body, true, false);
-    if (!st) {
-        return st;
+    if (opts_.use_chunks) {
+        append_record_to_chunk(RecordOpcode::kSchema, body);
+    } else {
+        st = write_record(RecordOpcode::kSchema, body, true, false);
+        if (!st) {
+            return st;
+        }
     }
     schemas_.emplace(schema.id, schema);
     schema_order_.push_back(schema.id);
@@ -774,13 +1057,17 @@ Status Writer::add_channel_with_id(const Channel& channel) {
     if (!st) {
         return st;
     }
-    st = write_record(RecordOpcode::kChannel, body, true, false);
-    if (!st) {
-        return st;
+    if (opts_.use_chunks) {
+        append_record_to_chunk(RecordOpcode::kChannel, body);
+    } else {
+        st = write_record(RecordOpcode::kChannel, body, true, false);
+        if (!st) {
+            return st;
+        }
     }
     channels_.emplace(channel.id, channel);
     channel_order_.push_back(channel.id);
-    stats_.channel_count = static_cast<uint16_t>(channels_.size());
+    stats_.channel_count = static_cast<uint32_t>(channels_.size());
     return Status::Ok();
 }
 
@@ -818,6 +1105,14 @@ Status Writer::write_message(uint16_t channel_id, uint32_t sequence, uint64_t lo
 Status Writer::close() {
     if (file_ == nullptr) {
         return Status::Error("writer is not open");
+    }
+
+    if (opts_.use_chunks) {
+        Status cst = flush_chunk();
+        if (!cst) {
+            abort();
+            return cst;
+        }
     }
 
     const uint32_t data_crc_val = opts_.compute_data_crc ? data_crc_.finalize() : 0U;
@@ -867,6 +1162,24 @@ Status Writer::close() {
         }
         offsets.push_back(SummaryOffset{static_cast<uint8_t>(RecordOpcode::kChannel), group_start,
                                         pos_ - group_start});
+    }
+
+    if (!chunk_indexes_.empty()) {
+        const uint64_t group_start = pos_;
+        for (const auto& ci : chunk_indexes_) {
+            st = encode_chunk_index(ci, body);
+            if (!st) {
+                abort();
+                return st;
+            }
+            st = write_record(RecordOpcode::kChunkIndex, body, false, true);
+            if (!st) {
+                abort();
+                return st;
+            }
+        }
+        offsets.push_back(SummaryOffset{static_cast<uint8_t>(RecordOpcode::kChunkIndex),
+                                        group_start, pos_ - group_start});
     }
 
     {
@@ -978,6 +1291,7 @@ Reader::Reader(Reader&& other) noexcept
       data_limit_(other.data_limit_), header_(std::move(other.header_)), footer_(other.footer_),
       data_end_(other.data_end_), statistics_(std::move(other.statistics_)),
       schemas_(std::move(other.schemas_)), channels_(std::move(other.channels_)),
+      chunk_indexes_(std::move(other.chunk_indexes_)),
       summary_offsets_(std::move(other.summary_offsets_)) {
     other.file_ = nullptr;
     other.file_size_ = 0U;
@@ -998,6 +1312,7 @@ Reader& Reader::operator=(Reader&& other) noexcept {
         statistics_ = std::move(other.statistics_);
         schemas_ = std::move(other.schemas_);
         channels_ = std::move(other.channels_);
+        chunk_indexes_ = std::move(other.chunk_indexes_);
         summary_offsets_ = std::move(other.summary_offsets_);
         other.file_ = nullptr;
         other.file_size_ = 0U;
@@ -1021,6 +1336,7 @@ void Reader::close() noexcept {
     statistics_.reset();
     schemas_.clear();
     channels_.clear();
+    chunk_indexes_.clear();
     summary_offsets_.clear();
 }
 
@@ -1209,6 +1525,13 @@ Status Reader::parse_summary_section(uint64_t summary_start, uint64_t summary_en
                 return st;
             }
             channels_[ch.id] = std::move(ch);
+        } else if (op == static_cast<uint8_t>(RecordOpcode::kChunkIndex)) {
+            ChunkIndex ci;
+            st = decode_chunk_index(body.data(), body.size(), ci);
+            if (!st) {
+                return st;
+            }
+            chunk_indexes_.push_back(std::move(ci));
         } else if (op == static_cast<uint8_t>(RecordOpcode::kStatistics)) {
             Statistics stats;
             st = decode_statistics(body.data(), body.size(), stats);
@@ -1264,6 +1587,9 @@ Status Reader::validate_and_locate_data_end(const ReaderOptions& opts) {
     bool saw_header = false;
     bool saw_data_end = false;
     Crc32 crc;
+    if (opts.validate_crcs) {
+        crc.update(kMagic.data(), kMagic.size());
+    }
     std::vector<uint8_t> buf(kIoBufferBytes);
 
     while (cur < data_limit_) {
@@ -1447,26 +1773,10 @@ Status Reader::process_record_bytes(uint8_t opcode, const uint8_t* body, std::si
         return Status::Ok();
     }
     if (opcode == static_cast<uint8_t>(RecordOpcode::kChunk)) {
-        ByteReader r(body, body_len);
-        uint64_t start_t = 0U;
-        uint64_t end_t = 0U;
-        uint64_t uncomp_size = 0U;
-        uint32_t uncomp_crc = 0U;
-        std::string compression;
         std::vector<uint8_t> records;
-        if (!r.read_u64(start_t) || !r.read_u64(end_t) || !r.read_u64(uncomp_size) ||
-            !r.read_u32(uncomp_crc) || !r.read_string(compression) || !r.read_bytes(records) ||
-            r.remaining() != 0U) {
-            return Status::Error("malformed Chunk record");
-        }
-        if (!compression.empty() && compression != "none") {
-            return Status::Error("compressed chunks are not supported: " + compression);
-        }
-        if (records.size() != uncomp_size) {
-            return Status::Error("Chunk uncompressed_size mismatch");
-        }
-        if (uncomp_crc != 0U && crc32(records.data(), records.size()) != uncomp_crc) {
-            return Status::Error("Chunk uncompressed CRC-32 mismatch");
+        Status cst = decompress_and_verify_chunk(body, body_len, records);
+        if (!cst) {
+            return cst;
         }
         std::size_t off = 0U;
         while (off < records.size()) {
@@ -1516,7 +1826,8 @@ Status Reader::read_messages(const MessageCallback& cb, const ReadFilter& filter
             return Status::Error("record exceeds addressable memory");
         }
         if (op == static_cast<uint8_t>(RecordOpcode::kHeader) ||
-            op == static_cast<uint8_t>(RecordOpcode::kDataEnd)) {
+            op == static_cast<uint8_t>(RecordOpcode::kDataEnd) ||
+            op == static_cast<uint8_t>(RecordOpcode::kMessageIndex)) {
             cur += blen;
             continue;
         }
@@ -1645,7 +1956,8 @@ Status Reader::next(MessageStream& stream, Message& out_msg, const Channel*& out
             return Status::Error("record length exceeds DataEnd offset");
         }
         if (op == static_cast<uint8_t>(RecordOpcode::kHeader) ||
-            op == static_cast<uint8_t>(RecordOpcode::kDataEnd)) {
+            op == static_cast<uint8_t>(RecordOpcode::kDataEnd) ||
+            op == static_cast<uint8_t>(RecordOpcode::kMessageIndex)) {
             stream.offset_ += blen;
             continue;
         }
@@ -1675,26 +1987,9 @@ Status Reader::next(MessageStream& stream, Message& out_msg, const Channel*& out
         } else if (op == static_cast<uint8_t>(RecordOpcode::kMessage)) {
             return handle_msg(body.data(), body.size());
         } else if (op == static_cast<uint8_t>(RecordOpcode::kChunk)) {
-            ByteReader r(body.data(), body.size());
-            uint64_t start_t = 0U;
-            uint64_t end_t = 0U;
-            uint64_t uncomp_size = 0U;
-            uint32_t uncomp_crc = 0U;
-            std::string compression;
-            if (!r.read_u64(start_t) || !r.read_u64(end_t) || !r.read_u64(uncomp_size) ||
-                !r.read_u32(uncomp_crc) || !r.read_string(compression) ||
-                !r.read_bytes(stream.chunk_buf_) || r.remaining() != 0U) {
-                return Status::Error("malformed Chunk record");
-            }
-            if (!compression.empty() && compression != "none") {
-                return Status::Error("compressed chunks are not supported: " + compression);
-            }
-            if (stream.chunk_buf_.size() != uncomp_size) {
-                return Status::Error("Chunk uncompressed_size mismatch");
-            }
-            if (uncomp_crc != 0U &&
-                crc32(stream.chunk_buf_.data(), stream.chunk_buf_.size()) != uncomp_crc) {
-                return Status::Error("Chunk uncompressed CRC-32 mismatch");
+            Status cst = decompress_and_verify_chunk(body.data(), body.size(), stream.chunk_buf_);
+            if (!cst) {
+                return cst;
             }
             stream.chunk_pos_ = 0U;
             stream.in_chunk_ = true;

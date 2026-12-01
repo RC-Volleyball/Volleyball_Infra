@@ -22,6 +22,7 @@
 #include <unordered_map>
 
 #include "bag_common.hpp"
+#include "vbi/ros_messages.hpp"
 
 namespace vbi::bag {
 namespace {
@@ -189,9 +190,12 @@ std::vector<uint8_t> load_schema_bytes(const std::optional<std::string>& schema_
 class WriterManager {
   public:
     WriterManager(std::filesystem::path output_path, uint64_t split_bytes,
-                  std::optional<std::string> schema_dir)
+                  std::optional<std::string> schema_dir, bool verify_on_close,
+                  std::string compression, uint64_t chunk_size_bytes, bool use_chunks)
         : output_path_(std::move(output_path)), split_bytes_(split_bytes),
-          schema_dir_(std::move(schema_dir)) {}
+          schema_dir_(std::move(schema_dir)), verify_on_close_(verify_on_close),
+          compression_(std::move(compression)), chunk_size_bytes_(chunk_size_bytes),
+          use_chunks_(use_chunks) {}
 
     ~WriterManager() {
         if (writer_.is_open()) {
@@ -291,8 +295,11 @@ class WriterManager {
         wopts.compute_data_crc = true;
         wopts.compute_summary_crc = true;
         wopts.atomic_partial = true;
-        wopts.verify_on_close = true;
+        wopts.verify_on_close = verify_on_close_;
         wopts.fsync_on_close = true;
+        wopts.use_chunks = use_chunks_;
+        wopts.chunk_size_bytes = chunk_size_bytes_;
+        wopts.compression = compression_;
         const auto part_path = next_part_path();
         return writer_.open(part_path, wopts);
     }
@@ -320,20 +327,32 @@ class WriterManager {
 
         uint16_t schema_id = 0U;
         if (!snap.desc.schema.empty()) {
-            auto s_it = active_schemas_.find(snap.desc.schema);
+            const std::string_view canonical_schema =
+                vbi::cdr::normalize_type_name(snap.desc.schema);
+            const std::string schema_name =
+                canonical_schema.empty() ? snap.desc.schema : std::string(canonical_schema);
+            auto s_it = active_schemas_.find(schema_name);
             if (s_it != active_schemas_.end()) {
                 schema_id = s_it->second;
             } else {
                 vbi::mcap::Schema schema;
-                schema.name = snap.desc.schema;
-                schema.encoding = snap.desc.encoding.empty() ? "raw" : snap.desc.encoding;
-                schema.data = load_schema_bytes(schema_dir_, snap.desc.schema, schema.encoding);
+                schema.name = schema_name;
+                if (const auto embedded = vbi::cdr::schema_text(schema_name);
+                    embedded.has_value()) {
+                    schema.encoding = "ros2msg";
+                    schema.data.assign(embedded->begin(), embedded->end());
+                } else {
+                    std::string schema_enc =
+                        (snap.desc.encoding == "cdr") ? std::string{} : snap.desc.encoding;
+                    schema.data = load_schema_bytes(schema_dir_, schema_name, schema_enc);
+                    schema.encoding = std::move(schema_enc);
+                }
                 vbi::mcap::Status sst = writer_.add_schema(schema);
                 if (!sst) {
                     return sst;
                 }
                 schema_id = schema.id;
-                active_schemas_.emplace(snap.desc.schema, schema_id);
+                active_schemas_.emplace(schema_name, schema_id);
             }
         }
 
@@ -365,6 +384,10 @@ class WriterManager {
     std::filesystem::path output_path_;
     uint64_t split_bytes_{0U};
     std::optional<std::string> schema_dir_;
+    bool verify_on_close_{false};
+    std::string compression_{"auto"};
+    uint64_t chunk_size_bytes_{4ULL * 1024ULL * 1024ULL};
+    bool use_chunks_{true};
     vbi::mcap::Writer writer_;
     std::size_t part_idx_{0U};
     std::unordered_map<std::string, uint16_t> active_schemas_;
@@ -612,11 +635,11 @@ int run_record(const RecordOptions& opts) {
 
     SignalScope signals;
     const uint64_t start_ns = vbi::now_boottime_ns();
-    const std::optional<uint64_t> deadline_ns =
-        opts.duration_sec.has_value()
-            ? std::optional<uint64_t>(
-                  start_ns + static_cast<uint64_t>(std::llround(*opts.duration_sec * 1000000000.0)))
-            : std::nullopt;
+    const bool has_deadline = opts.duration_sec.has_value();
+    const uint64_t deadline_ns =
+        has_deadline
+            ? (start_ns + static_cast<uint64_t>(std::llround(*opts.duration_sec * 1000000000.0)))
+            : 0ULL;
 
     auto poll_discovery = [&]() {
         if (discover_all) {
@@ -675,7 +698,8 @@ int run_record(const RecordOptions& opts) {
     uint64_t dropped = 0U;
 
     if (!event_mode) {
-        WriterManager wm(opts.output_path, split_bytes, opts.schema_dir);
+        WriterManager wm(opts.output_path, split_bytes, opts.schema_dir, opts.verify_on_close,
+                         opts.compression, opts.chunk_size_bytes, opts.use_chunks);
         std::mutex queue_mu;
         std::condition_variable queue_cv;
         std::deque<RecordedSample> queue;
@@ -726,7 +750,7 @@ int run_record(const RecordOptions& opts) {
                     },
                     dropped);
             }
-            if (deadline_ns.has_value() && vbi::now_boottime_ns() >= *deadline_ns) {
+            if (has_deadline && vbi::now_boottime_ns() >= deadline_ns) {
                 break;
             }
             signals.wait_ms(2);
@@ -762,7 +786,7 @@ int run_record(const RecordOptions& opts) {
         if (all_required_subscribed(subs, discover_all)) {
             break;
         }
-        if (deadline_ns.has_value() && vbi::now_boottime_ns() >= *deadline_ns) {
+        if (has_deadline && vbi::now_boottime_ns() >= deadline_ns) {
             const auto receipt =
                 build_receipt("not_triggered", nullptr, subs, dropped, true, false, "", 0U, 0U);
             std::printf("%s\n", receipt.dump().c_str());
@@ -879,8 +903,7 @@ int run_record(const RecordOptions& opts) {
                 break;
             }
         } else {
-            if (g_stop_requested != 0 ||
-                (deadline_ns.has_value() && vbi::now_boottime_ns() >= *deadline_ns)) {
+            if (g_stop_requested != 0 || (has_deadline && vbi::now_boottime_ns() >= deadline_ns)) {
                 break;
             }
         }
@@ -910,7 +933,8 @@ int run_record(const RecordOptions& opts) {
         all_samples.begin(), all_samples.end(),
         [](const RecordedSample& a, const RecordedSample& b) { return a.log_time < b.log_time; });
 
-    WriterManager wm(opts.output_path, split_bytes, opts.schema_dir);
+    WriterManager wm(opts.output_path, split_bytes, opts.schema_dir, opts.verify_on_close,
+                     opts.compression, opts.chunk_size_bytes, opts.use_chunks);
     for (const auto& item : all_samples) {
         vbi::mcap::Status wst = wm.write_sample(item);
         if (!wst) {

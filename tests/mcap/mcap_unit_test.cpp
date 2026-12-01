@@ -87,6 +87,7 @@ TEST(McapUnitTest, RoundtripRecordsStatisticsMagicAndCrcs) {
     wopts.compute_summary_crc = true;
     wopts.atomic_partial = true;
     wopts.verify_on_close = true;
+    wopts.use_chunks = false;
 
     ASSERT_TRUE(writer.open(mcap_path, wopts).ok);
     EXPECT_FALSE(std::filesystem::exists(mcap_path));
@@ -153,10 +154,10 @@ TEST(McapUnitTest, RoundtripRecordsStatisticsMagicAndCrcs) {
     EXPECT_GT(reader.footer().summary_offset_start, reader.footer().summary_start);
     EXPECT_EQ(reader.summary_offsets().size(), 3U);
 
-    // Manually verify DataEnd CRC covers [8, data_end_offset) and Summary CRC covers
-    // [summary_start, footer_offset + 25).
+    // Verify DataEnd CRC covers [0, data_end_offset) (including leading magic) and Summary CRC
+    // covers [summary_start, footer_offset + 25).
     const uint32_t expected_data_crc =
-        vbi::mcap::crc32(raw.data() + 8U, reader.data_end_offset() - 8U);
+        vbi::mcap::crc32(raw.data(), static_cast<std::size_t>(reader.data_end_offset()));
     EXPECT_EQ(reader.data_end().data_section_crc, expected_data_crc);
     const std::size_t footer_offset = raw.size() - 37U;
     const uint32_t expected_summary_crc =
@@ -171,6 +172,7 @@ TEST(McapUnitTest, RoundtripRecordsStatisticsMagicAndCrcs) {
     EXPECT_EQ(st.channel_count, 2U);
     EXPECT_EQ(st.attachment_count, 0U);
     EXPECT_EQ(st.metadata_count, 0U);
+    EXPECT_EQ(st.chunk_count, 0U);
     EXPECT_EQ(st.message_start_time, 1100ULL);
     EXPECT_EQ(st.message_end_time, 2300ULL);
     EXPECT_EQ(st.channel_message_counts.at(ch1.id), 5U);
@@ -348,6 +350,84 @@ topics:
         vbi::mcap::RecordProfile out;
         EXPECT_FALSE(vbi::mcap::parse_record_profile_yaml(bad, out).ok) << "Input:\n" << bad;
     }
+}
+
+TEST(McapUnitTest, ChunkedZstdIndexesAndStreamingRoundtrip) {
+    TempDir tmp;
+    ASSERT_FALSE(tmp.path().empty());
+    const auto mcap_path = tmp.path() / "chunked_zstd.mcap";
+
+    vbi::mcap::Writer writer;
+    vbi::mcap::WriterOptions wopts;
+    wopts.profile = "ros2";
+    wopts.library = "vbi-mcap";
+    wopts.compute_data_crc = true;
+    wopts.compute_summary_crc = true;
+    wopts.verify_on_close = true;
+    wopts.use_chunks = true;
+    wopts.chunk_size_bytes = 512U;
+    wopts.compression = "auto";
+
+    ASSERT_TRUE(writer.open(mcap_path, wopts).ok);
+
+    vbi::mcap::Schema s1{0U, "std_msgs/msg/Header", "ros2msg", {'h', 'd', 'r'}};
+    ASSERT_TRUE(writer.add_schema(s1).ok);
+    vbi::mcap::Channel ch1{0U, s1.id, "/vbi/ch1", "cdr", {}};
+    ASSERT_TRUE(writer.add_channel(ch1).ok);
+    vbi::mcap::Channel ch2{0U, s1.id, "/vbi/ch2", "cdr", {}};
+    ASSERT_TRUE(writer.add_channel(ch2).ok);
+
+    const std::vector<uint8_t> rep_payload(256U, 0x5AU);
+    for (uint32_t i = 1U; i <= 12U; ++i) {
+        const uint16_t cid = ((i % 2U) == 1U) ? ch1.id : ch2.id;
+        ASSERT_TRUE(writer
+                        .write_message(cid, i, 10000ULL + i * 100ULL, 9000ULL + i * 100ULL,
+                                       rep_payload.data(), rep_payload.size())
+                        .ok);
+    }
+    ASSERT_TRUE(writer.close().ok);
+
+    const auto raw = read_all_bytes(mcap_path);
+    vbi::mcap::Reader reader;
+    ASSERT_TRUE(reader.open(mcap_path).ok);
+    ASSERT_TRUE(reader.statistics().has_value());
+    EXPECT_EQ(reader.statistics()->message_count, 12U);
+    EXPECT_EQ(reader.statistics()->channel_count, 2U);
+    EXPECT_GE(reader.statistics()->chunk_count, 2U);
+    EXPECT_EQ(reader.chunk_indexes().size(), reader.statistics()->chunk_count);
+    EXPECT_EQ(reader.summary_offsets().size(), 4U);
+
+    const uint32_t expected_data_crc =
+        vbi::mcap::crc32(raw.data(), static_cast<std::size_t>(reader.data_end_offset()));
+    EXPECT_EQ(reader.data_end().data_section_crc, expected_data_crc);
+
+    for (const auto& ci : reader.chunk_indexes()) {
+        EXPECT_GT(ci.chunk_length, 0U);
+        EXPECT_GT(ci.message_index_length, 0U);
+        EXPECT_FALSE(ci.message_index_offsets.empty());
+        EXPECT_LT(ci.compressed_size, ci.uncompressed_size);
+    }
+
+    vbi::mcap::MessageStream stream;
+    ASSERT_TRUE(reader.open_stream(stream).ok);
+    std::vector<uint32_t> streamed_seqs;
+    while (true) {
+        vbi::mcap::Message msg;
+        const vbi::mcap::Channel* ch = nullptr;
+        const vbi::mcap::Schema* schema = nullptr;
+        bool has_more = false;
+        ASSERT_TRUE(reader.next(stream, msg, ch, schema, has_more).ok);
+        if (!has_more) {
+            break;
+        }
+        ASSERT_NE(ch, nullptr);
+        ASSERT_NE(schema, nullptr);
+        EXPECT_EQ(msg.data.size(), 256U);
+        streamed_seqs.push_back(msg.sequence);
+    }
+    ASSERT_EQ(streamed_seqs.size(), 12U);
+    EXPECT_EQ(streamed_seqs.front(), 1U);
+    EXPECT_EQ(streamed_seqs.back(), 12U);
 }
 
 } // namespace

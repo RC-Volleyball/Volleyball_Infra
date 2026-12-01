@@ -437,9 +437,21 @@ TEST(VbiBagE2ETest, ContinuousRecordInfoExtractSplitMergeExportAndPlay) {
     const auto info_json = nlohmann::json::parse(out);
     EXPECT_EQ(info_json.at("message_count"), 14ULL);
     EXPECT_EQ(info_json.at("channel_count"), 4ULL);
+    EXPECT_GE(info_json.at("chunk_count").get<uint64_t>(), 1ULL);
     EXPECT_EQ(info_json.at("total_sequence_gaps"), 1ULL);
     EXPECT_LE(info_json.at("min_log_time_ns").get<uint64_t>(),
               info_json.at("max_log_time_ns").get<uint64_t>());
+
+    // Verify embedded full ros2msg schema auto-population for sensor_msgs/msg/Image.
+    bool saw_ros_img_schema = false;
+    for (const auto& s : info_json.at("schemas")) {
+        if (s.at("name") == "sensor_msgs/msg/Image") {
+            EXPECT_EQ(s.at("encoding"), "ros2msg");
+            EXPECT_GT(s.at("data_bytes").get<uint64_t>(), 100ULL);
+            saw_ros_img_schema = true;
+        }
+    }
+    EXPECT_TRUE(saw_ros_img_schema);
 
     // 2) extract
     const auto extracted_path = tmp.path() / "ball3d_only.mcap";

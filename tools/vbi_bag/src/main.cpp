@@ -131,6 +131,21 @@ int parse_and_run_record(int argc, char** argv) {
             if (v == nullptr)
                 return 2;
             opts.trigger_topic = v;
+        } else if (arg == "--verify-on-close") {
+            opts.verify_on_close = true;
+        } else if (arg == "--compression") {
+            const char* v = require_next(argc, argv, i, "--compression");
+            if (v == nullptr)
+                return 2;
+            opts.compression = v;
+        } else if (arg == "--chunk-size-bytes") {
+            const char* v = require_next(argc, argv, i, "--chunk-size-bytes");
+            uint64_t val = 0U;
+            if (v == nullptr || !parse_u64_arg(v, val))
+                return 2;
+            opts.chunk_size_bytes = val;
+        } else if (arg == "--unchunked") {
+            opts.use_chunks = false;
         } else if (arg == "--help" || arg == "-h") {
             print_usage();
             return 0;

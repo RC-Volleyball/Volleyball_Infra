@@ -96,12 +96,25 @@ struct Message {
 struct Statistics {
     uint64_t message_count{0U};
     uint16_t schema_count{0U};
-    uint16_t channel_count{0U};
+    uint32_t channel_count{0U};
     uint32_t attachment_count{0U};
     uint32_t metadata_count{0U};
+    uint32_t chunk_count{0U};
     uint64_t message_start_time{0U};
     uint64_t message_end_time{0U};
     std::map<uint16_t, uint64_t> channel_message_counts;
+};
+
+struct ChunkIndex {
+    uint64_t message_start_time{0U};
+    uint64_t message_end_time{0U};
+    uint64_t chunk_start_offset{0U};
+    uint64_t chunk_length{0U};
+    std::map<uint16_t, uint64_t> message_index_offsets;
+    uint64_t message_index_length{0U};
+    std::string compression;
+    uint64_t compressed_size{0U};
+    uint64_t uncompressed_size{0U};
 };
 
 struct SummaryOffset {
@@ -128,6 +141,9 @@ struct WriterOptions {
     bool atomic_partial{true};
     bool verify_on_close{false};
     bool fsync_on_close{true};
+    bool use_chunks{true};
+    uint64_t chunk_size_bytes{4ULL * 1024ULL * 1024ULL};
+    std::string compression{"auto"};
 };
 
 /// Spec-conformant MCAP v0 streaming writer with optional atomic .partial commit.
@@ -161,7 +177,7 @@ class Writer {
     void abort() noexcept;
 
     [[nodiscard]] bool is_open() const noexcept { return file_ != nullptr; }
-    [[nodiscard]] uint64_t bytes_written() const noexcept { return pos_; }
+    [[nodiscard]] uint64_t bytes_written() const noexcept { return pos_ + chunk_buf_.size(); }
     [[nodiscard]] uint64_t message_count() const noexcept { return stats_.message_count; }
     [[nodiscard]] const Statistics& statistics() const noexcept { return stats_; }
     [[nodiscard]] const std::filesystem::path& output_path() const noexcept { return final_path_; }
@@ -174,10 +190,14 @@ class Writer {
                         bool update_summary_crc);
     Status write_message_record(uint16_t channel_id, uint32_t sequence, uint64_t log_time,
                                 uint64_t publish_time, const uint8_t* data, std::size_t size);
+    void append_record_to_chunk(RecordOpcode opcode, const std::vector<uint8_t>& body);
+    Status flush_chunk();
+    void reset_chunk_state() noexcept;
     void cleanup_open_handle() noexcept;
 
     std::FILE* file_{nullptr};
     WriterOptions opts_{};
+    std::string resolved_compression_;
     std::filesystem::path final_path_;
     std::filesystem::path write_path_;
     uint64_t pos_{0U};
@@ -191,6 +211,13 @@ class Writer {
     std::vector<uint16_t> schema_order_;
     std::vector<uint16_t> channel_order_;
     Statistics stats_{};
+
+    std::vector<uint8_t> chunk_buf_;
+    std::map<uint16_t, std::vector<std::pair<uint64_t, uint64_t>>> chunk_msg_offsets_;
+    bool chunk_has_messages_{false};
+    uint64_t chunk_start_time_{0U};
+    uint64_t chunk_end_time_{0U};
+    std::vector<ChunkIndex> chunk_indexes_;
 };
 
 struct ReaderOptions {
@@ -245,6 +272,9 @@ class Reader {
     }
     [[nodiscard]] const std::map<uint16_t, Schema>& schemas() const noexcept { return schemas_; }
     [[nodiscard]] const std::map<uint16_t, Channel>& channels() const noexcept { return channels_; }
+    [[nodiscard]] const std::vector<ChunkIndex>& chunk_indexes() const noexcept {
+        return chunk_indexes_;
+    }
     [[nodiscard]] const std::vector<SummaryOffset>& summary_offsets() const noexcept {
         return summary_offsets_;
     }
@@ -277,6 +307,7 @@ class Reader {
     std::optional<Statistics> statistics_;
     mutable std::map<uint16_t, Schema> schemas_;
     mutable std::map<uint16_t, Channel> channels_;
+    std::vector<ChunkIndex> chunk_indexes_;
     std::vector<SummaryOffset> summary_offsets_;
 };
 

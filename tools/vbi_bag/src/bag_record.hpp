@@ -21,6 +21,10 @@ struct RecordOptions {
     std::optional<double> event_before_sec;
     std::optional<double> event_after_sec;
     std::optional<std::string> trigger_topic;
+    bool verify_on_close{false};
+    std::string compression{"auto"};
+    uint64_t chunk_size_bytes{4ULL * 1024ULL * 1024ULL};
+    bool use_chunks{true};
 };
 
 int run_record(const RecordOptions& opts);

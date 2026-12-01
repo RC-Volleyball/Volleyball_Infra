@@ -121,7 +121,7 @@ vbi::mcap::WriterOptions default_atomic_writer_opts() {
     opts.compute_data_crc = true;
     opts.compute_summary_crc = true;
     opts.atomic_partial = true;
-    opts.verify_on_close = true;
+    opts.verify_on_close = false;
     opts.fsync_on_close = true;
     return opts;
 }
@@ -202,6 +202,9 @@ int run_info(const InfoOptions& opts) {
         j["message_count"] = total_msgs;
         j["schema_count"] = reader.schemas().size();
         j["channel_count"] = reader.channels().size();
+        j["chunk_count"] = reader.statistics().has_value()
+                               ? reader.statistics()->chunk_count
+                               : static_cast<uint32_t>(reader.chunk_indexes().size());
         j["min_log_time_ns"] = min_log;
         j["max_log_time_ns"] = max_log;
         j["min_publish_time_ns"] = min_pub;

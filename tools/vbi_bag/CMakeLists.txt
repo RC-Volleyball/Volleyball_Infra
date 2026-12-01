@@ -10,6 +10,7 @@ vbi_project_options(vbi_bag)
 target_link_libraries(vbi_bag PRIVATE
     vbi::mcap
     vbi::meta
+    vbi::cdr
     nlohmann_json::nlohmann_json
     Threads::Threads
 )
