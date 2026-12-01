@@ -1,0 +1,33 @@
+# Python 与编辑器本地产物
+__pycache__/
+*.py[cod]
+/.venv*/
+/.pytest_cache/
+/.coverage
+/.vscode/
+/.idea/
+
+# 编译、运行与录制产物
+/build/
+/build-*/
+/out/
+/target/
+/dist/
+*.egg-info/
+/install/
+/log/
+/runs/
+/data/
+/artifacts/
+*.tmp
+*.partial
+
+# 本机配置与模型文件
+/configs/local/
+/configs/local.*
+/CMakeUserPresets.json
+/.env
+/.env.*
+/models/**/*.onnx
+/models/**/*.pt
+/models/**/*.engine

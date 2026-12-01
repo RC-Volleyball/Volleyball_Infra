@@ -1,0 +1,69 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 22,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vbi-v2-release",
+      "displayName": "VBI v2 Release (offline caches)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/vbi-v2-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_STANDARD": "17",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/build/provider-install",
+        "BUILD_TESTING": "ON",
+        "VBI_ENABLE_TRACING": "OFF",
+        "VBI_ENABLE_ROS2": "OFF"
+      }
+    },
+    {
+      "name": "vbi-v2-trace",
+      "inherits": "vbi-v2-release",
+      "displayName": "VBI v2 Perfetto Trace (offline caches)",
+      "binaryDir": "${sourceDir}/build/vbi-v2-trace",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "VBI_ENABLE_TRACING": "ON",
+        "VBI_PERFETTO_SDK": "${sourceDir}/build/m1-tools/sdk"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vbi-v2-release",
+      "configurePreset": "vbi-v2-release"
+    },
+    {
+      "name": "vbi-v2-trace",
+      "configurePreset": "vbi-v2-trace"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "vbi-v2-release",
+      "configurePreset": "vbi-v2-release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 60
+      }
+    },
+    {
+      "name": "vbi-v2-trace",
+      "configurePreset": "vbi-v2-trace",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 60
+      }
+    }
+  ]
+}

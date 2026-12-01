@@ -1,0 +1,15 @@
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["build", "build-*", "artifacts", "runs", "target"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+explicit_package_bases = true
+files = ["benchmarks/m1", "bindings/prototype/python_probe.py", "tests/contract/test_m1_evidence.py", "tools/ci_report.py", "tests/cmake/run_thread_sanitizer.py", "apps/vbictl/trace_analysis.py", "tests/contract/test_ci_report.py", "tests/cmake/run_python_imports.py"]
+
+# 原有草案 schema 检查器的动态 JSON 类型收紧仍属 I1；不以该范围声明全仓已 strict。

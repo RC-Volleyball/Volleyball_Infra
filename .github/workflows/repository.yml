@@ -1,0 +1,71 @@
+name: vbi-ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libssl-dev
+      - name: Fetch offline dependencies
+        run: |
+          mkdir -p build/deps
+          git clone --filter=blob:none https://github.com/eclipse-iceoryx/iceoryx2.git build/deps/iceoryx2-135d09dd
+          git -C build/deps/iceoryx2-135d09dd switch --detach 135d09dd8b29f321f1725920d434864c4e512378
+          git clone --filter=blob:none https://github.com/google/googletest.git build/deps/googletest-52eb8108
+          git -C build/deps/googletest-52eb8108 switch --detach 52eb8108c5bdec04579160ae17225d66034bd723
+          mkdir -p build/deps/nlohmann-3.12.0/nlohmann
+          curl --fail --location --silent --show-error \
+            --output build/deps/nlohmann-3.12.0/nlohmann/json.hpp \
+            https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp
+      - name: Build iceoryx2-cxx provider
+        env:
+          CARGO_HOME: ${{ github.workspace }}/build/cargo-home
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/provider-rust
+        run: |
+          cargo build --release --package iceoryx2-ffi-c \
+            --manifest-path build/deps/iceoryx2-135d09dd/Cargo.toml
+          cmake -S build/deps/iceoryx2-135d09dd/iceoryx2-cmake-modules -B build/provider-cmake/modules -G Ninja \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/build/provider-install" -DCMAKE_BUILD_TYPE=Release
+          cmake --install build/provider-cmake/modules
+          cmake -S build/deps/iceoryx2-135d09dd/iceoryx2-c -B build/provider-cmake/c -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/build/provider-install" \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/build/provider-install" -DBUILD_TESTING=OFF \
+            -DRUST_BUILD_ARTIFACT_PATH="$CARGO_TARGET_DIR/release"
+          cmake --build build/provider-cmake/c --parallel
+          cmake --install build/provider-cmake/c
+          cmake -S build/deps/iceoryx2-135d09dd/iceoryx2-bb/cxx -B build/provider-cmake/bb -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DBUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/build/provider-install" \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/build/provider-install"
+          cmake --build build/provider-cmake/bb --parallel
+          cmake --install build/provider-cmake/bb
+          cmake -S build/deps/iceoryx2-135d09dd/iceoryx2-cxx -B build/provider-cmake/cxx -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DBUILD_TESTING=OFF \
+            -DIOX2_FEATURE_FLATBUFFERS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/build/provider-install" \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/build/provider-install"
+          cmake --build build/provider-cmake/cxx --parallel
+          cmake --install build/provider-cmake/cxx
+      - name: Configure, build, and test
+        run: |
+          cmake --preset vbi-v2-release
+          cmake --build --preset vbi-v2-release
+          ctest --preset vbi-v2-release --output-on-failure
+          python3 -m unittest discover -s tests/meta -p "test_*.py" -v

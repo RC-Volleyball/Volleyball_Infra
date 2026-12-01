@@ -1,0 +1,16 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+find_dependency(iceoryx2-cxx 0.10 CONFIG)
+
+include("${CMAKE_CURRENT_LIST_DIR}/vbiTargets.cmake")
+
+if(TARGET vbi::nlohmann_json AND NOT TARGET nlohmann_json::nlohmann_json)
+    add_library(nlohmann_json::nlohmann_json ALIAS vbi::nlohmann_json)
+endif()
+
+set(VBI_ENABLE_TRACING @VBI_ENABLE_TRACING@)
+set(VBI_ENABLE_ROS2 @VBI_ENABLE_ROS2@)
+
+check_required_components(vbi)

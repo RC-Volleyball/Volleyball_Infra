@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.onnx binary
+*.pt binary
+# 逐字保留上游许可，首行的尾空格也是已核对摘要的一部分。
+configs/licenses/nlohmann-json-LICENSE.MIT whitespace=-blank-at-eol
