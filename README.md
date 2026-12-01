@@ -9,16 +9,17 @@ Instead of wrapping `iceoryx2` inside an opaque topic manager, every module uses
 | Component | Targets / Binaries | Role |
 | :--- | :--- | :--- |
 | `libs/vbi_meta` | `vbi::meta` | 64 B `MsgHeader`, FNV-1a, boottime clock, `iox2` attribute & POD helpers |
-| `libs/vbi_mcap` | `vbi::mcap` | Self-contained MCAP v0 writer/reader, CRC-32, YAML profile parser |
+| `libs/vbi_mcap` | `vbi::mcap` | Chunked MCAP v0 (`ZSTD` optional, CRC-32, indexes), YAML profile parser |
 | `libs/vbi_cdr` | `vbi::cdr` | Strict `CDR_LE` codec and ROS 2 `.msg` schema registry (`schemas/`) |
 | `libs/vbi_trace` | `vbi::trace` | Non-blocking Perfetto trace ring (`VBI_ENABLE_TRACING=ON\|OFF`) |
-| `libs/vbi_control` | `vbi::control` | POD wire types, deterministic `SafetyGate`, zero-copy `ControlBus` |
-| `python/vbi/` | `meta`, `trace`, `control` | Matching binary wire codecs, `TraceLogger`, Python `SafetyGate` |
+| `libs/vbi_control` | `vbi::control`, `vbi::control_c` | POD wire types, deterministic `SafetyGate`, `ControlBus`, C ABI `.so` |
+| `python/vbi/` | `meta`, `trace`, `control`, `ipc`, `adapters` | Binary parity codecs, SHM bindings, `SimControlAdapter`, `RealChassisAdapter` |
+| `schemas/ros2_pkgs/` | `volleyball_interfaces`, `motor_control_ros2` | `ament_cmake` ROS 2 message packages for `colcon build` |
 | `tools/vbi_bag` | `vbi-bag` | `record` (continuous / `SIGUSR1` event window), `info`, `play`, `export-*` |
 | `tools/vbi_trace` | `vbi-trace` | Perfetto `collect`, `analyze`, and HTML `open` CLI |
-| `tools/vbi_bridge` | `vbi-bridge-sim`, `vbi-bridge` | YAML-routed `iceoryx2` <-> ROS 2 CDR bridge (`VBI_ENABLE_ROS2`) |
+| `tools/vbi_bridge` | `vbi-bridge-sim`, `vbi-bridge` | YAML-routed `iceoryx2` <-> ROS 2 CDR bridge (`stamp_mode`, QoS, `--ros-args`) |
 | `tools/vbi_diag` | `vbi-sys`, `vbi-diag` | Host telemetry publisher (`/sys/stats`) and SHM/topic/node diagnostics |
-| `examples/` | `vbi_stereo_{pub,sub}`, `vbi_rl_{sim_plant,controller}` | Stereo RGB (~2.76 MB) + ball obs and 100 Hz RL control loop demos |
+| `examples/` | `vbi_stereo_{pub,sub}`, `vbi_rl_*`, `mujoco_sim_adapter.py` | Stereo RGB (~2.76 MB) + ball obs and 100 Hz MuJoCo/C++ RL loops |
 
 ## Quickstart (Offline Build & Test)
 
@@ -52,7 +53,7 @@ python3 -m unittest discover -s tests/control_diag -p "test_*.py" -v
 - `vbi-trace`: capture `.pftrace`, query latency flows, and render HTML (`docs/trace.md`).
 - `vbi-bridge-sim` / `vbi-bridge`: route CDR topics between `iceoryx2` and ROS 2 (`docs/ros-bridge.md`).
 - `vbi-sys` / `vbi-diag`: publish `/sys/stats` and inspect SHM/topics/nodes (`docs/diag.md`).
-- `find_package(vbi CONFIG REQUIRED)` (after `cmake --install`) exports `vbi::meta`, `vbi::mcap`, `vbi::cdr`, `vbi::trace`, and `vbi::control`.
+- `find_package(vbi CONFIG REQUIRED)` (after `cmake --install`) exports `vbi::meta`, `vbi::mcap`, `vbi::cdr`, `vbi::trace`, `vbi::control`, and `vbi::control_c`.
 
 ## Documentation
 

@@ -34,7 +34,7 @@ int main() {
 ```
 
 - **Categories**: `"vbi.ipc"` (`"ipc"`), `"vbi.pipeline"` (`"pipeline"`), `"vbi.control"` (`"control"`), `"vbi.ros"` (`"ros"`).
-- **Cross-process flow**: `on_publish`, `on_receive`, and `VBI_TRACE_SCOPE` attach `perfetto::Flow::Global(hdr.trace_id)` so `trace_processor_shell` links producer -> IPC -> consumer slices in the `flow` table.
+- **Cross-process flow**: `on_publish`, `on_receive`, and `VBI_TRACE_SCOPE` attach `perfetto::Flow::Global(hdr.trace_id)`. `vbi-bridge`, `vbi_rl_sim_plant`, and `vbi_rl_controller` enable this via `--trace`, and `mujoco_sim_adapter.py --perfetto` exports via `libvbi_control_c.so`.
 - **Diagnostics**: `statistics()` returns `{recorded, exported, dropped_capacity, dropped_contention}`.
 
 ## Python Tracing (`vbi.trace.TraceLogger`)

@@ -20,22 +20,27 @@ All channels carry `vbi.encoding="pod"` in `iceoryx2` service attributes and use
 Both RL simulation and real swerve chassis deployment share `SafetyGate::step(cmd, state, now_ns, classic_fallback)`:
 
 1. **Invalid / NaN / Inf rejection**: Non-finite limits, state, or command inputs force immediate zero velocity (`ControlMode::kEstop`, `strike_trigger = 0`).
-2. **Fault latch & E-stop**: `state.fault_flags != 0` latches zero velocity (`SafetyReason::kFaultLatched`) until `SafetyGate::reset()` is called. `state.estop_active` (when `estop_required=true`) or `ControlMode::kEstop` forces zero velocity (`kEstopActive`).
-3. **Watchdog & classic fallback**: If `now_ns - cmd.stamp_ns > command_timeout_ns`, `SafetyGate` drops to zero velocity unless a non-null `classic_fallback` is itself fresh and non-estop (`kFallbackToClassic`).
-4. **Bounded RL residual (`kRlResidual`)**: Residual `(residual_vx, residual_vy, residual_wz)` is clamped to `±max_residual_ratio * max_v` (default `0.05` = 5%) and added to classic `(vx, vy, wz)`.
-5. **Velocity & acceleration limits**: Total XY velocity is elliptically clamped to `(max_vx, max_vy)`, `wz` to `±max_wz`, and step-to-step deltas are slew-limited by `max_accel_xy * dt` and `max_accel_wz * dt`.
+2. **Fault latch & E-stop**: `state.fault_flags != 0` latches zero velocity (`SafetyReason::kFaultLatched`) until `SafetyGate::reset()`. `state.estop_active` (`estop_required=true`) or `ControlMode::kEstop` forces zero velocity (`kEstopActive`).
+3. **Command & state watchdogs**: Stale `state.stamp_ns` (`state_timeout_ns > 0`) stops with `kStateTimeout`; stale `cmd.stamp_ns` (`command_timeout_ns`) stops unless a fresh `classic_fallback` applies (`kFallbackToClassic`).
+4. **Bounded RL residual (`kRlResidual`)**: Residual `(vx, vy, wz)` is clamped to `±max_residual_ratio * max_v` (or normalized `[-1, 1]` scaled when `residual_is_normalized=true`) and added to classic commands.
+5. **Velocity, accel & strike limits**: Elliptic XY clamp `(max_vx, max_vy)`, `±max_wz`, step accel slew (`max_accel_xy/wz * dt`), arm pitch/yaw angle+rate clamps, and `strike_cooldown_ns` gating.
 
-## Running the 2-Process RL Loop Demo
+## Python SHM (`vbi.ipc`) & Deployment Adapters (`vbi.adapters`)
+
+- `libvbi_control_c.so` (`vbi::control_c`) + `python/vbi/ipc.py` (`IpcNode`, `ControlBus`) expose zero-copy C++ `iceoryx2` SHM and Perfetto hooks directly to Python 3.10+.
+- `SimControlAdapter`: runs MuJoCo (`examples/rl_control_loop/mujoco_sim_adapter.py`) or custom plants in lockstep or `ControlBus` SIL.
+- `RealChassisAdapter`: fail-closed `USB2CAN_motor` G0 limits + triple watchdog (`/chassis_state`, `/cmd_vel`, `/emergency_stop` heartbeat) with `stamp_mode="auto"` `REALTIME -> BOOTTIME` conversion.
+
+## Running the 2-Process RL Loop Demos
 
 ```bash
 cmake --preset vbi-v2-release
-cmake --build build/vbi-v2-release --target vbi_rl_sim_plant vbi_rl_controller
+cmake --build build/vbi-v2-release --target vbi_rl_sim_plant vbi_rl_controller vbi_control_c
 
-# Terminal 1: 100 Hz planar swerve + ball sim plant
+# Terminal 1 (C++ plant or Python MuJoCo SIL plant, optional --trace / --perfetto):
 ./build/vbi-v2-release/examples/rl_control_loop/vbi_rl_sim_plant --root-path /tmp/vbi_rl --steps 300
+python3 examples/rl_control_loop/mujoco_sim_adapter.py --root-path /tmp/vbi_rl --steps 300 --perfetto
 
 # Terminal 2: classic + 5% RL residual policy gated by SafetyGate
-./build/vbi-v2-release/examples/rl_control_loop/vbi_rl_controller --root-path /tmp/vbi_rl --steps 300
+./build/vbi-v2-release/examples/rl_control_loop/vbi_rl_controller --root-path /tmp/vbi_rl --steps 300 --trace
 ```
-
-In Python (`python3`), `vbi.control` exposes identical `BallObservation3D`, `ChassisState`, `ControlCommand`, `SystemStats`, `SafetyLimits`, and `SafetyGate` classes for offline policy evaluation and sim-to-real checks.

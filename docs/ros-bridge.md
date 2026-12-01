@@ -20,12 +20,12 @@ On `iceoryx2`, bridged topics use readable service names with attributes `vbi.en
 
 ## 2. Timestamp Preservation Contract
 
-The bridge **never overwrites original sensor timestamps with wall-clock time**:
+The bridge preserves causal timestamps and converts across `CLOCK_BOOTTIME` (`iceoryx2`) and `CLOCK_REALTIME` (ROS 2 `header.stamp`) when `stamp_mode: convert` (default; set `stamp_mode: passthrough` to copy raw nanoseconds unchanged):
 
 | Direction | `MsgHeader.sensor_ts_ns` | `MsgHeader.pub_ts_ns` | ROS 2 `header.stamp` |
 | :--- | :--- | :--- | :--- |
-| `iox2_to_ros2` | Source (`!= 0` preferred) | Fallback when `sensor_ts_ns == 0` | Set from `sensor_ts_ns` (else `pub_ts_ns`) |
-| `ros2_to_iox2` | Copied from ROS `header.stamp` | `vbi::now_boottime_ns()` | Preserved verbatim in CDR payload |
+| `iox2_to_ros2` | Source (`!= 0` preferred) | Fallback when `sensor_ts_ns == 0` | Converted `BOOTTIME -> REALTIME` (if `convert`) |
+| `ros2_to_iox2` | ROS `header.stamp` converted `REALTIME -> BOOTTIME` | `vbi::now_boottime_ns()` | Preserved verbatim in CDR payload |
 
 - Headerless messages (`geometry_msgs/msg/Twist`) pass CDR bytes through unchanged and set `sensor_ts_ns = 0` on `ros2_to_iox2`.
 - Bidirectional routes (`direction: both`) suppress echo loops via `MsgHeader.source_hash` on `iceoryx2` and `ignore_local_publications` on ROS 2.
@@ -35,38 +35,35 @@ The bridge **never overwrites original sensor timestamps with wall-clock time**:
 ```yaml
 iox2_root: /tmp/vbi_iox2   # optional default iceoryx2 root path
 node_name: vbi_bridge
+stamp_mode: convert         # convert (default) | passthrough
 routes:
   - iox2_topic: /nx/ball/observation
     ros2_topic: /nx/ball/observation
     type: volleyball_interfaces/msg/NxBallObservation
     direction: iox2_to_ros2
+    qos: sensor_data        # reliable (default) | sensor_data (best-effort)
+    qos_depth: 5
   - iox2_topic: /chassis/state
     ros2_topic: /chassis_state
     type: motor_control_ros2/msg/ChassisState
     direction: ros2_to_iox2
-  - iox2_topic: /stereo/image_raw
-    ros2_topic: /stereo/image_raw
-    type: sensor_msgs/msg/Image
-    direction: both
+    qos: reliable
+    qos_depth: 10
 ```
 
 `direction` must be `iox2_to_ros2`, `ros2_to_iox2`, or `both`.
 
 ## 4. Building & Running
 
-- **Host simulator / CI (default `-DVBI_ENABLE_ROS2=OFF`)**: builds `vbi-bridge-sim` against `tools/vbi_bridge/fake_rclcpp/rclcpp/rclcpp.hpp` (in-process serialized ROS 2 bus) and runs full 2-process `iceoryx2` tests:
-  ```bash
-  cmake --preset vbi-v2-release
-  cmake --build --preset vbi-v2-release
-  ctest --test-dir build/vbi-v2-release -R "cdr|bridge" --output-on-failure
-  ./build/vbi-v2-release/tools/vbi_bridge/vbi-bridge-sim --config routes.yaml --duration-ms 5000
-  ```
-- **Target robot with ROS 2 sourced (`-DVBI_ENABLE_ROS2=ON`)**: builds `vbi-bridge` linking `rclcpp::rclcpp` (`GenericPublisher` / `GenericSubscription` over `rclcpp::SerializedMessage`):
+- **Host simulator / CI (default `-DVBI_ENABLE_ROS2=OFF`)**: builds `vbi-bridge-sim` against `tools/vbi_bridge/fake_rclcpp/rclcpp/rclcpp.hpp` and runs 2-process `iceoryx2` tests (`ctest -R "cdr|bridge"`).
+- **Target robot with ROS 2 sourced (`-DVBI_ENABLE_ROS2=ON`)**: build ROS 2 message packages in `schemas/ros2_pkgs/` first, then compile `vbi-bridge` (`--trace` and `--ros-args` supported):
   ```bash
   source /opt/ros/humble/setup.bash
+  colcon build --base-paths schemas/ros2_pkgs
+  source install/setup.bash
   cmake -S . -B build/ros2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DVBI_ENABLE_ROS2=ON
   cmake --build build/ros2 --target vbi-bridge
-  ./build/ros2/tools/vbi_bridge/vbi-bridge --config routes.yaml
+  ./build/ros2/tools/vbi_bridge/vbi-bridge --config routes.yaml --trace --ros-args -r __node:=vbi_bridge_live
   ```
 
 ## 5. ROS 1 Interoperability Note
