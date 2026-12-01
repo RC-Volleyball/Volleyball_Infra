@@ -21,14 +21,28 @@ enum class BridgeDirection {
     Both,
 };
 
+enum class StampMode {
+    Convert,
+    Passthrough,
+};
+
+enum class RosQosProfile {
+    Reliable,
+    SensorData,
+};
+
 [[nodiscard]] std::optional<BridgeDirection> parse_direction(std::string_view text) noexcept;
 [[nodiscard]] std::string_view to_string(BridgeDirection dir) noexcept;
+[[nodiscard]] std::optional<StampMode> parse_stamp_mode(std::string_view text) noexcept;
+[[nodiscard]] std::optional<RosQosProfile> parse_qos_profile(std::string_view text) noexcept;
 
 struct BridgeRoute {
     std::string iox2_topic;
     std::string ros2_topic;
     std::string type;
     BridgeDirection direction{BridgeDirection::Both};
+    RosQosProfile qos{RosQosProfile::Reliable};
+    uint64_t qos_depth{10U};
     std::string iox2_root;
     uint64_t subscriber_buffer_size{16U};
     uint64_t initial_max_slice_len{4096U};
@@ -37,6 +51,7 @@ struct BridgeRoute {
 struct BridgeConfig {
     std::string iox2_root;
     std::string node_name{"vbi_bridge"};
+    StampMode stamp_mode{StampMode::Convert};
     std::vector<BridgeRoute> routes;
 };
 
@@ -58,12 +73,13 @@ struct Iox2ToRos2Result {
 };
 
 /// Convert an iceoryx2 CDR payload + MsgHeader into ROS 2 serialized CDR bytes.
-/// Timestamp rule: preserves MsgHeader.sensor_ts_ns (if nonzero, else pub_ts_ns) into ROS
-/// header.stamp.
+/// Timestamp rule: takes MsgHeader.sensor_ts_ns (else pub_ts_ns), and converts BOOTTIME->REALTIME
+/// when stamp_mode == StampMode::Convert.
 [[nodiscard]] Iox2ToRos2Result convert_iox2_to_ros2(std::string_view ros_type,
                                                     const vbi::MsgHeader& iox_hdr,
                                                     const uint8_t* payload,
-                                                    std::size_t payload_size);
+                                                    std::size_t payload_size,
+                                                    StampMode stamp_mode = StampMode::Convert);
 
 struct Ros2ToIox2Result {
     bool ok{false};
@@ -73,12 +89,14 @@ struct Ros2ToIox2Result {
 };
 
 /// Convert ROS 2 serialized CDR bytes into MsgHeader + payload metadata.
-/// Timestamp rule: preserves ROS header.stamp into MsgHeader.sensor_ts_ns and sets pub_ts_ns =
+/// Timestamp rule: extracts ROS header.stamp (converting REALTIME->BOOTTIME when
+/// stamp_mode == StampMode::Convert) into MsgHeader.sensor_ts_ns and sets pub_ts_ns =
 /// now_boottime_ns().
 [[nodiscard]] Ros2ToIox2Result convert_ros2_to_iox2(std::string_view ros_type,
                                                     const uint8_t* cdr_data, std::size_t cdr_size,
                                                     uint64_t seq, uint64_t source_hash,
-                                                    uint64_t trace_id_hint = 0U);
+                                                    uint64_t trace_id_hint = 0U,
+                                                    StampMode stamp_mode = StampMode::Convert);
 
 struct BridgeStats {
     uint64_t iox2_rx{0U};

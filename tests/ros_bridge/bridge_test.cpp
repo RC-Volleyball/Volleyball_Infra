@@ -78,8 +78,32 @@ routes:
     EXPECT_EQ(parsed.config->routes[1].type, vbi::cdr::ChassisState::kTypeName);
     EXPECT_EQ(parsed.config->routes[1].direction, BridgeDirection::Both);
     EXPECT_EQ(parsed.config->routes[1].iox2_root, "/tmp/other");
+    EXPECT_EQ(parsed.config->stamp_mode, StampMode::Convert);
+
+    const char* qos_yaml = R"(
+stamp_mode: passthrough
+routes:
+  - iox2_topic: /cam/left/image_raw
+    ros2_topic: /cam/left/image_raw
+    type: sensor_msgs/msg/Image
+    direction: ros2_to_iox2
+    qos: sensor_data
+    qos_depth: 5
+)";
+    const auto qos_parsed = parse_bridge_config(qos_yaml);
+    ASSERT_TRUE(qos_parsed) << qos_parsed.error;
+    EXPECT_EQ(qos_parsed.config->stamp_mode, StampMode::Passthrough);
+    ASSERT_EQ(qos_parsed.config->routes.size(), 1U);
+    EXPECT_EQ(qos_parsed.config->routes[0].qos, RosQosProfile::SensorData);
+    EXPECT_EQ(qos_parsed.config->routes[0].qos_depth, 5U);
 
     EXPECT_FALSE(parse_bridge_config("routes:\n"));
+    EXPECT_FALSE(
+        parse_bridge_config("stamp_mode: bogus\nroutes:\n  - iox2_topic: /a\n    ros2_topic: /a\n  "
+                            "  type: geometry_msgs/msg/Twist\n    direction: both\n"));
+    EXPECT_FALSE(
+        parse_bridge_config("routes:\n  - iox2_topic: /a\n    ros2_topic: /a\n    type: "
+                            "geometry_msgs/msg/Twist\n    direction: both\n    qos: bogus\n"));
     EXPECT_FALSE(parse_bridge_config("routes:\n  - iox2_topic: /a\n    ros2_topic: /a\n    type: "
                                      "bad/Type\n    direction: both\n"));
     EXPECT_FALSE(parse_bridge_config("routes:\n  - iox2_topic: /a\n    ros2_topic: /a\n    type: "
@@ -103,7 +127,7 @@ TEST(BridgeTimestampTest, PureConversionsPreserveTimestampsWithoutWallClockOverw
     hdr.payload_bytes = static_cast<uint32_t>(pose_cdr.size());
 
     const auto to_ros = convert_iox2_to_ros2(vbi::cdr::PoseStamped::kTypeName, hdr, pose_cdr.data(),
-                                             pose_cdr.size());
+                                             pose_cdr.size(), StampMode::Passthrough);
     ASSERT_TRUE(to_ros.ok) << to_ros.error;
     EXPECT_EQ(to_ros.preserved_stamp_ns, hdr.sensor_ts_ns);
     const auto decoded_pose = vbi::cdr::deserialize<vbi::cdr::PoseStamped>(to_ros.cdr_bytes);
@@ -111,26 +135,27 @@ TEST(BridgeTimestampTest, PureConversionsPreserveTimestampsWithoutWallClockOverw
     EXPECT_EQ(decoded_pose->header.stamp.sec, 123456789);
     EXPECT_EQ(decoded_pose->header.stamp.nanosec, 12345678U);
 
-    // 2. iox2 -> ros2 falls back to pub_ts_ns when sensor_ts_ns == 0
+    // 2. iox2 -> ros2 falls back to pub_ts_ns when sensor_ts_ns == 0 (Passthrough)
     hdr.sensor_ts_ns = 0ULL;
     hdr.pub_ts_ns = 55000000123ULL;
-    const auto fallback_ros = convert_iox2_to_ros2(vbi::cdr::PoseStamped::kTypeName, hdr,
-                                                   pose_cdr.data(), pose_cdr.size());
+    const auto fallback_ros =
+        convert_iox2_to_ros2(vbi::cdr::PoseStamped::kTypeName, hdr, pose_cdr.data(),
+                             pose_cdr.size(), StampMode::Passthrough);
     ASSERT_TRUE(fallback_ros.ok);
     const auto decoded_fb = vbi::cdr::deserialize<vbi::cdr::PoseStamped>(fallback_ros.cdr_bytes);
     ASSERT_TRUE(decoded_fb.has_value());
     EXPECT_EQ(decoded_fb->header.stamp.sec, 55);
     EXPECT_EQ(decoded_fb->header.stamp.nanosec, 123U);
 
-    // 3. ros2 -> iox2 preserves exact ROS header.stamp (even old stamp) into sensor_ts_ns, sets
-    // pub_ts_ns
+    // 3. ros2 -> iox2 preserves exact ROS header.stamp in Passthrough mode, sets pub_ts_ns
     vbi::cdr::ChassisState cs;
     cs.header.stamp = {777, 888999000U};
     cs.header.frame_id = "base_link";
     const auto cs_cdr = vbi::cdr::serialize(cs);
     const uint64_t t_before = vbi::now_boottime_ns();
-    const auto to_iox = convert_ros2_to_iox2(vbi::cdr::ChassisState::kTypeName, cs_cdr.data(),
-                                             cs_cdr.size(), 9U, 0x1234ULL, 0ULL);
+    const auto to_iox =
+        convert_ros2_to_iox2(vbi::cdr::ChassisState::kTypeName, cs_cdr.data(), cs_cdr.size(), 9U,
+                             0x1234ULL, 0ULL, StampMode::Passthrough);
     const uint64_t t_after = vbi::now_boottime_ns();
     ASSERT_TRUE(to_iox.ok) << to_iox.error;
     EXPECT_EQ(to_iox.header.sensor_ts_ns, 777888999000ULL);
@@ -138,15 +163,41 @@ TEST(BridgeTimestampTest, PureConversionsPreserveTimestampsWithoutWallClockOverw
     EXPECT_LE(to_iox.header.pub_ts_ns, t_after);
     EXPECT_NE(to_iox.header.trace_id, 0ULL);
 
-    // 4. Headerless Twist leaves CDR intact and sets sensor_ts_ns = 0
+    // 4. StampMode::Convert aligns BOOTTIME <-> REALTIME within 50 ms
+    vbi::MsgHeader live_hdr{};
+    live_hdr.seq = 10U;
+    live_hdr.sensor_ts_ns = vbi::now_boottime_ns();
+    live_hdr.pub_ts_ns = live_hdr.sensor_ts_ns;
+    live_hdr.payload_bytes = static_cast<uint32_t>(pose_cdr.size());
+    const auto conv_ros =
+        convert_iox2_to_ros2(vbi::cdr::PoseStamped::kTypeName, live_hdr, pose_cdr.data(),
+                             pose_cdr.size(), StampMode::Convert);
+    ASSERT_TRUE(conv_ros.ok) << conv_ros.error;
+    const uint64_t rt_now = vbi::now_realtime_ns();
+    const uint64_t diff_rt = (rt_now > conv_ros.preserved_stamp_ns)
+                                 ? (rt_now - conv_ros.preserved_stamp_ns)
+                                 : (conv_ros.preserved_stamp_ns - rt_now);
+    EXPECT_LT(diff_rt, 50000000ULL);
+
+    const auto roundtrip_iox =
+        convert_ros2_to_iox2(vbi::cdr::PoseStamped::kTypeName, conv_ros.cdr_bytes.data(),
+                             conv_ros.cdr_bytes.size(), 11U, 0x5678ULL, 0ULL, StampMode::Convert);
+    ASSERT_TRUE(roundtrip_iox.ok) << roundtrip_iox.error;
+    const uint64_t diff_bt = (roundtrip_iox.header.sensor_ts_ns > live_hdr.sensor_ts_ns)
+                                 ? (roundtrip_iox.header.sensor_ts_ns - live_hdr.sensor_ts_ns)
+                                 : (live_hdr.sensor_ts_ns - roundtrip_iox.header.sensor_ts_ns);
+    EXPECT_LT(diff_bt, 50000000ULL);
+
+    // 5. Headerless Twist leaves CDR intact and sets sensor_ts_ns = 0
     vbi::cdr::Twist twist;
     twist.linear.x = 2.0;
     const auto twist_cdr = vbi::cdr::serialize(twist);
     vbi::MsgHeader twist_hdr{};
     twist_hdr.sensor_ts_ns = 123456789ULL;
     twist_hdr.payload_bytes = static_cast<uint32_t>(twist_cdr.size());
-    const auto twist_ros = convert_iox2_to_ros2(vbi::cdr::Twist::kTypeName, twist_hdr,
-                                                twist_cdr.data(), twist_cdr.size());
+    const auto twist_ros =
+        convert_iox2_to_ros2(vbi::cdr::Twist::kTypeName, twist_hdr, twist_cdr.data(),
+                             twist_cdr.size(), StampMode::Passthrough);
     ASSERT_TRUE(twist_ros.ok);
     EXPECT_EQ(twist_ros.cdr_bytes, twist_cdr);
 }
@@ -159,6 +210,7 @@ TEST(BridgeIntegrationTest, TwoProcessIox2AndFakeRclcppBidirectionalRoundtrip) {
     const std::string yaml = "iox2_root: " + tmp.path() +
                              "\n"
                              "node_name: vbi_test_bridge\n"
+                             "stamp_mode: passthrough\n"
                              "routes:\n"
                              "  - iox2_topic: /test/nx_ball\n"
                              "    ros2_topic: /ros/nx_ball\n"
@@ -414,15 +466,24 @@ TEST(BridgeCliTest, VbiBridgeSimStartsAndExitsCleanly) {
             << "  - iox2_topic: /cli/twist\n"
             << "    ros2_topic: /cli/twist\n"
             << "    type: geometry_msgs/msg/Twist\n"
-            << "    direction: both\n";
+            << "    direction: both\n"
+            << "    qos: sensor_data\n";
     }
 
     const pid_t pid = ::fork();
     ASSERT_GE(pid, 0);
     if (pid == 0) {
-        const char* argv[] = {
-            VBI_BRIDGE_SIM_PATH, "--config", cfg_path.c_str(), "--duration-ms", "120",
-            "--quiet",           nullptr};
+        const char* argv[] = {VBI_BRIDGE_SIM_PATH,
+                              "--config",
+                              cfg_path.c_str(),
+                              "--duration-ms",
+                              "120",
+                              "--quiet",
+                              "--ros-args",
+                              "-r",
+                              "__node:=remapped_bridge",
+                              "--",
+                              nullptr};
         ::execv(VBI_BRIDGE_SIM_PATH, const_cast<char* const*>(argv));
         ::_exit(127);
     }
@@ -431,6 +492,35 @@ TEST(BridgeCliTest, VbiBridgeSimStartsAndExitsCleanly) {
     ASSERT_EQ(::waitpid(pid, &status, 0), pid);
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(BridgeQosTest, FakeRclcppEnforcesBestEffortVsReliableCompatibility) {
+    rclcpp::fake::reset_bus();
+    auto node = rclcpp::Node::make_shared("qos_test_node");
+    std::size_t reliable_rx = 0U;
+    std::size_t best_effort_rx = 0U;
+
+    const auto rel_qos = rclcpp::QoS(rclcpp::KeepLast(4)).reliable();
+    const auto sd_qos = rclcpp::QoS(rclcpp::KeepLast(4)).best_effort().durability_volatile();
+
+    auto sub_rel = node->create_generic_subscription(
+        "/qos/sensor", vbi::cdr::Twist::kTypeName, rel_qos,
+        [&reliable_rx](std::shared_ptr<rclcpp::SerializedMessage>) { ++reliable_rx; });
+    auto sub_sd = node->create_generic_subscription(
+        "/qos/sensor", vbi::cdr::Twist::kTypeName, sd_qos,
+        [&best_effort_rx](std::shared_ptr<rclcpp::SerializedMessage>) { ++best_effort_rx; });
+
+    auto pub_sd = node->create_generic_publisher("/qos/sensor", vbi::cdr::Twist::kTypeName, sd_qos);
+    vbi::cdr::Twist tw;
+    const auto bytes = vbi::cdr::serialize(tw);
+    rclcpp::SerializedMessage msg(bytes.size());
+    std::memcpy(msg.get_rcl_serialized_message().buffer, bytes.data(), bytes.size());
+    msg.get_rcl_serialized_message().buffer_length = bytes.size();
+    pub_sd->publish(msg);
+
+    rclcpp::spin_some(node);
+    EXPECT_EQ(reliable_rx, 0U);
+    EXPECT_EQ(best_effort_rx, 1U);
 }
 
 } // namespace

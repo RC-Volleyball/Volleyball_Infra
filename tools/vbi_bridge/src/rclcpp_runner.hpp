@@ -13,6 +13,7 @@
 
 #include "vbi/meta.hpp"
 #include "vbi/ros2_bridge.hpp"
+#include "vbi/trace.hpp"
 
 namespace vbi::bridge::runner {
 
@@ -24,25 +25,36 @@ struct CliOptions {
     uint64_t duration_ms{0U};
     uint64_t max_messages{0U};
     bool quiet{false};
+    bool trace{false};
     bool help{false};
 };
 
 inline void print_usage(const char* prog) {
     std::fprintf(stderr,
                  "Usage: %s --config FILE.yaml [--iox2-root DIR] [--node-name NAME] "
-                 "[--poll-ms N] [--duration-ms N] [--max-messages N] [--quiet]\n",
+                 "[--poll-ms N] [--duration-ms N] [--max-messages N] [--trace] [--quiet]\n",
                  prog);
 }
 
-inline bool parse_cli(int argc, char** argv, CliOptions& opts) {
+inline bool has_help_flag(int argc, const char* const* argv) noexcept {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
+        if (arg == "-h" || arg == "--help") {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool parse_cli(const std::vector<std::string>& args, CliOptions& opts) {
+    for (std::size_t i = 1U; i < args.size(); ++i) {
+        const std::string_view arg(args[i]);
         auto next_val = [&](const char* flag) -> const char* {
-            if (i + 1 >= argc) {
+            if (i + 1U >= args.size()) {
                 std::fprintf(stderr, "Missing value for %s\n", flag);
                 return nullptr;
             }
-            return argv[++i];
+            return args[++i].c_str();
         };
         if (arg == "-h" || arg == "--help") {
             opts.help = true;
@@ -78,10 +90,12 @@ inline bool parse_cli(int argc, char** argv, CliOptions& opts) {
             if (v == nullptr)
                 return false;
             opts.max_messages = std::strtoull(v, nullptr, 10);
+        } else if (arg == "--trace") {
+            opts.trace = true;
         } else if (arg == "--quiet" || arg == "-q") {
             opts.quiet = true;
         } else {
-            std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            std::fprintf(stderr, "Unknown argument: %s\n", args[i].c_str());
             return false;
         }
     }
@@ -92,20 +106,48 @@ inline bool parse_cli(int argc, char** argv, CliOptions& opts) {
     return true;
 }
 
+inline rclcpp::QoS make_route_qos(const vbi::bridge::BridgeRoute& route) {
+    rclcpp::QoS qos{rclcpp::KeepLast(static_cast<std::size_t>(route.qos_depth))};
+    if (route.qos == vbi::bridge::RosQosProfile::SensorData) {
+        qos.best_effort().durability_volatile();
+    } else {
+        qos.reliable();
+    }
+    return qos;
+}
+
 inline int run_bridge_with_rclcpp(int argc, char** argv) {
+    const char* prog = (argc > 0 && argv != nullptr) ? argv[0] : "vbi-bridge";
+    if (has_help_flag(argc, argv)) {
+        print_usage(prog);
+        return 0;
+    }
+
+    rclcpp::init(argc, argv);
+    const std::vector<std::string> clean_args = rclcpp::remove_ros_arguments(argc, argv);
+
     CliOptions opts;
-    if (!parse_cli(argc, argv, opts)) {
-        print_usage(argv[0]);
+    if (!parse_cli(clean_args, opts)) {
+        print_usage(prog);
+        if (rclcpp::ok()) {
+            rclcpp::shutdown();
+        }
         return 2;
     }
     if (opts.help) {
-        print_usage(argv[0]);
+        print_usage(prog);
+        if (rclcpp::ok()) {
+            rclcpp::shutdown();
+        }
         return 0;
     }
 
     auto parsed = vbi::bridge::load_bridge_config_file(opts.config_path);
     if (!parsed) {
         std::fprintf(stderr, "Config error: %s\n", parsed.error.c_str());
+        if (rclcpp::ok()) {
+            rclcpp::shutdown();
+        }
         return 2;
     }
     vbi::bridge::BridgeConfig cfg = std::move(*parsed.config);
@@ -119,18 +161,23 @@ inline int run_bridge_with_rclcpp(int argc, char** argv) {
         cfg.node_name = opts.node_name;
     }
 
-    rclcpp::init(argc, argv);
+    if (opts.trace) {
+        vbi::trace::TraceOptions topts;
+        topts.in_process = false;
+        (void)vbi::trace::init(topts);
+    }
+
     auto ros_node = rclcpp::Node::make_shared(cfg.node_name);
 
     std::vector<rclcpp::GenericPublisher::SharedPtr> ros_pubs(cfg.routes.size());
     std::vector<rclcpp::GenericSubscription::SharedPtr> ros_subs(cfg.routes.size());
 
-    const auto qos = rclcpp::QoS(rclcpp::KeepLast(10)).reliable();
     for (std::size_t i = 0U; i < cfg.routes.size(); ++i) {
         const auto& route = cfg.routes[i];
         if (route.direction == vbi::bridge::BridgeDirection::Iox2ToRos2 ||
             route.direction == vbi::bridge::BridgeDirection::Both) {
-            ros_pubs[i] = ros_node->create_generic_publisher(route.ros2_topic, route.type, qos);
+            ros_pubs[i] = ros_node->create_generic_publisher(route.ros2_topic, route.type,
+                                                             make_route_qos(route));
         }
     }
 
@@ -156,7 +203,12 @@ inline int run_bridge_with_rclcpp(int argc, char** argv) {
 
     if (!bridge) {
         std::fprintf(stderr, "Bridge initialization failed: %s\n", bridge_err.c_str());
-        rclcpp::shutdown();
+        if (opts.trace) {
+            vbi::trace::shutdown();
+        }
+        if (rclcpp::ok()) {
+            rclcpp::shutdown();
+        }
         return 1;
     }
 
@@ -167,7 +219,7 @@ inline int run_bridge_with_rclcpp(int argc, char** argv) {
         if (route.direction == vbi::bridge::BridgeDirection::Ros2ToIox2 ||
             route.direction == vbi::bridge::BridgeDirection::Both) {
             ros_subs[i] = ros_node->create_generic_subscription(
-                route.ros2_topic, route.type, qos,
+                route.ros2_topic, route.type, make_route_qos(route),
                 [&bridge, i](std::shared_ptr<rclcpp::SerializedMessage> msg) {
                     if (!msg) {
                         return;
@@ -192,6 +244,9 @@ inline int run_bridge_with_rclcpp(int argc, char** argv) {
     while (rclcpp::ok()) {
         bridge->poll_iox2();
         rclcpp::spin_some(ros_node);
+        if (opts.trace) {
+            (void)vbi::trace::export_pending();
+        }
 
         if (opts.max_messages > 0U) {
             const auto st = bridge->stats();
@@ -219,7 +274,13 @@ inline int run_bridge_with_rclcpp(int argc, char** argv) {
                     static_cast<unsigned long long>(st.dropped_echo));
     }
 
-    rclcpp::shutdown();
+    if (opts.trace) {
+        (void)vbi::trace::export_pending();
+        vbi::trace::shutdown();
+    }
+    if (rclcpp::ok()) {
+        rclcpp::shutdown();
+    }
     return 0;
 }
 

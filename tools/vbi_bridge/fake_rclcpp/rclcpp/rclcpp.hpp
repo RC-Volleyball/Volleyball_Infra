@@ -153,6 +153,7 @@ struct SubscriptionEntry {
     uint64_t node_id{0U};
     std::string topic;
     std::string type;
+    bool reliable{true};
     bool ignore_local_publications{false};
     std::function<void(std::shared_ptr<SerializedMessage>)> callback;
     std::atomic<bool> alive{true};
@@ -201,7 +202,7 @@ class InProcessBus {
     }
 
     void publish(uint64_t pub_node_id, const std::string& topic, const std::string& type,
-                 const SerializedMessage& msg) {
+                 bool pub_reliable, const SerializedMessage& msg) {
         std::lock_guard<std::mutex> lock(mu_);
         ++published_counts_[topic];
         auto it = topic_subs_.find(topic);
@@ -220,6 +221,10 @@ class InProcessBus {
                 continue;
             }
             if (!sp->type.empty() && !type.empty() && sp->type != type) {
+                continue;
+            }
+            // Match DDS QoS: a Reliable subscription cannot match a BestEffort publisher.
+            if (sp->reliable && !pub_reliable) {
                 continue;
             }
             if (sp->ignore_local_publications && sp->node_id == pub_node_id) {
@@ -278,7 +283,7 @@ class GenericPublisher {
         : node_id_(node_id), topic_(std::move(topic)), type_(std::move(type)), qos_(qos) {}
 
     void publish(const SerializedMessage& msg) {
-        detail::InProcessBus::instance().publish(node_id_, topic_, type_, msg);
+        detail::InProcessBus::instance().publish(node_id_, topic_, type_, qos_.is_reliable(), msg);
     }
 
     const std::string& get_topic_name() const noexcept { return topic_; }
@@ -331,12 +336,13 @@ class Node {
     template <typename CallbackT>
     GenericSubscription::SharedPtr
     create_generic_subscription(const std::string& topic_name, const std::string& topic_type,
-                                const QoS& /*qos*/, CallbackT&& callback,
+                                const QoS& qos, CallbackT&& callback,
                                 const SubscriptionOptions& options = SubscriptionOptions{}) {
         auto entry = std::make_shared<detail::SubscriptionEntry>();
         entry->node_id = node_id_;
         entry->topic = topic_name;
         entry->type = topic_type;
+        entry->reliable = qos.is_reliable();
         entry->ignore_local_publications = options.ignore_local_publications;
         entry->callback = std::forward<CallbackT>(callback);
         detail::InProcessBus::instance().add_subscription(entry);
@@ -360,6 +366,23 @@ inline std::atomic<bool>& context_ok_flag() noexcept {
 
 inline void init(int, const char* const*) {
     context_ok_flag().store(true, std::memory_order_release);
+}
+
+inline std::vector<std::string> remove_ros_arguments(int argc, char const* const* argv) {
+    std::vector<std::string> out;
+    if (argc <= 0 || argv == nullptr) {
+        return out;
+    }
+    out.emplace_back(argv[0]);
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--ros-args") {
+            while (++i < argc && std::string(argv[i]) != "--") {
+            }
+            continue;
+        }
+        out.emplace_back(argv[i]);
+    }
+    return out;
 }
 
 inline bool ok() noexcept { return context_ok_flag().load(std::memory_order_acquire); }

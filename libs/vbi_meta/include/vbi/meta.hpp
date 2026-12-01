@@ -72,6 +72,61 @@ inline uint64_t now_boottime_ns() noexcept {
     return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL) + static_cast<uint64_t>(ts.tv_nsec);
 }
 
+/// Return current CLOCK_REALTIME timestamp in nanoseconds.
+inline uint64_t now_realtime_ns() noexcept {
+    struct timespec ts{};
+    if (::clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0U;
+    }
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0) {
+        return 0U;
+    }
+    return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL) + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+/// Estimate (CLOCK_REALTIME - CLOCK_BOOTTIME) offset in nanoseconds using bracketed sampling.
+inline int64_t boottime_to_realtime_offset_ns() noexcept {
+    const uint64_t bt0 = now_boottime_ns();
+    const uint64_t rt = now_realtime_ns();
+    const uint64_t bt1 = now_boottime_ns();
+    if (rt == 0U || bt0 == 0U || bt1 < bt0) {
+        return 0;
+    }
+    const uint64_t bt_mid = bt0 + ((bt1 - bt0) / 2ULL);
+    if (rt >= bt_mid) {
+        return static_cast<int64_t>(rt - bt_mid);
+    }
+    return -static_cast<int64_t>(bt_mid - rt);
+}
+
+inline constexpr uint64_t kUnixEpochThresholdNs = 1000000000000000000ULL;
+
+/// Convert a CLOCK_BOOTTIME timestamp to CLOCK_REALTIME nanoseconds.
+inline uint64_t boottime_to_realtime_ns(uint64_t bt_ns) noexcept {
+    if (bt_ns == 0U || bt_ns >= kUnixEpochThresholdNs) {
+        return bt_ns;
+    }
+    const int64_t offset = boottime_to_realtime_offset_ns();
+    if (offset >= 0) {
+        return bt_ns + static_cast<uint64_t>(offset);
+    }
+    const uint64_t neg = static_cast<uint64_t>(-offset);
+    return (bt_ns > neg) ? (bt_ns - neg) : 0U;
+}
+
+/// Convert a CLOCK_REALTIME timestamp to CLOCK_BOOTTIME nanoseconds.
+inline uint64_t realtime_to_boottime_ns(uint64_t rt_ns) noexcept {
+    if (rt_ns == 0U || rt_ns < kUnixEpochThresholdNs) {
+        return rt_ns;
+    }
+    const int64_t offset = boottime_to_realtime_offset_ns();
+    if (offset >= 0) {
+        const uint64_t off_u = static_cast<uint64_t>(offset);
+        return (rt_ns > off_u) ? (rt_ns - off_u) : 0U;
+    }
+    return rt_ns + static_cast<uint64_t>(-offset);
+}
+
 /// Check whether a MsgHeader carries the expected magic and protocol version.
 constexpr bool valid_header(const MsgHeader& hdr) noexcept {
     return hdr.magic == kMsgMagic && hdr.version == kMsgVersion;

@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "vbi/iox2_meta.hpp"
+#include "vbi/trace.hpp"
 
 namespace vbi::bridge {
 namespace {
@@ -94,6 +95,8 @@ struct PendingRoute {
     std::string type;
     std::string direction;
     bool has_direction{false};
+    std::string qos;
+    uint64_t qos_depth{10U};
     std::string iox2_root;
     uint64_t subscriber_buffer_size{16U};
     uint64_t initial_max_slice_len{4096U};
@@ -128,6 +131,20 @@ bool apply_route_kv(PendingRoute& route, std::string_view key, std::string_view 
             return false;
         }
         route.has_direction = true;
+        return true;
+    }
+    if (key == "qos") {
+        if (!unquote_scalar(val, route.qos)) {
+            err = "invalid quoted value for qos";
+            return false;
+        }
+        return true;
+    }
+    if (key == "qos_depth") {
+        if (!parse_u64_scalar(val, route.qos_depth) || route.qos_depth == 0U) {
+            err = "invalid qos_depth";
+            return false;
+        }
         return true;
     }
     if (key == "iox2_root") {
@@ -185,10 +202,21 @@ bool finalize_route(const PendingRoute& pending, const std::string& default_root
         err = "invalid route direction '" + pending.direction + "'";
         return false;
     }
+    RosQosProfile qos_profile = RosQosProfile::Reliable;
+    if (!pending.qos.empty()) {
+        const auto parsed_qos = parse_qos_profile(pending.qos);
+        if (!parsed_qos.has_value()) {
+            err = "invalid route qos '" + pending.qos + "'";
+            return false;
+        }
+        qos_profile = *parsed_qos;
+    }
     out.iox2_topic = pending.iox2_topic;
     out.ros2_topic = pending.ros2_topic;
     out.type = std::string(canonical_type);
     out.direction = *parsed_dir;
+    out.qos = qos_profile;
+    out.qos_depth = pending.qos_depth;
     out.iox2_root = pending.iox2_root.empty() ? default_root : pending.iox2_root;
     out.subscriber_buffer_size = pending.subscriber_buffer_size;
     out.initial_max_slice_len = pending.initial_max_slice_len;
@@ -303,6 +331,22 @@ std::string_view to_string(BridgeDirection dir) noexcept {
     return "both";
 }
 
+std::optional<StampMode> parse_stamp_mode(std::string_view text) noexcept {
+    if (text == "convert")
+        return StampMode::Convert;
+    if (text == "passthrough")
+        return StampMode::Passthrough;
+    return std::nullopt;
+}
+
+std::optional<RosQosProfile> parse_qos_profile(std::string_view text) noexcept {
+    if (text == "reliable")
+        return RosQosProfile::Reliable;
+    if (text == "sensor_data")
+        return RosQosProfile::SensorData;
+    return std::nullopt;
+}
+
 ConfigParseResult parse_bridge_config(std::string_view yaml_text) {
     BridgeConfig cfg;
     std::vector<PendingRoute> pending_routes;
@@ -353,6 +397,18 @@ ConfigParseResult parse_bridge_config(std::string_view yaml_text) {
                     return {std::nullopt,
                             "line " + std::to_string(line_no) + ": invalid node_name"};
                 }
+            } else if (key == "stamp_mode") {
+                std::string mode_str;
+                if (!unquote_scalar(val, mode_str)) {
+                    return {std::nullopt,
+                            "line " + std::to_string(line_no) + ": invalid stamp_mode"};
+                }
+                const auto parsed_mode = parse_stamp_mode(mode_str);
+                if (!parsed_mode.has_value()) {
+                    return {std::nullopt, "line " + std::to_string(line_no) +
+                                              ": invalid stamp_mode '" + mode_str + "'"};
+                }
+                cfg.stamp_mode = *parsed_mode;
             } else {
                 return {std::nullopt, "line " + std::to_string(line_no) +
                                           ": unknown top-level key '" + std::string(key) + "'"};
@@ -441,7 +497,8 @@ ConfigParseResult load_bridge_config_file(const std::string& path) {
 }
 
 Iox2ToRos2Result convert_iox2_to_ros2(std::string_view ros_type, const vbi::MsgHeader& iox_hdr,
-                                      const uint8_t* payload, std::size_t payload_size) {
+                                      const uint8_t* payload, std::size_t payload_size,
+                                      StampMode stamp_mode) {
     Iox2ToRos2Result res;
     if (!vbi::valid_header(iox_hdr)) {
         res.error = "invalid MsgHeader magic or version";
@@ -471,8 +528,10 @@ Iox2ToRos2Result convert_iox2_to_ros2(std::string_view ros_type, const vbi::MsgH
     }
 
     res.cdr_bytes.assign(payload, payload + effective_size);
-    const uint64_t effective_ts_ns =
+    const uint64_t raw_ts_ns =
         (iox_hdr.sensor_ts_ns != 0U) ? iox_hdr.sensor_ts_ns : iox_hdr.pub_ts_ns;
+    const uint64_t effective_ts_ns =
+        (stamp_mode == StampMode::Convert) ? vbi::boottime_to_realtime_ns(raw_ts_ns) : raw_ts_ns;
 
     if (vbi::cdr::type_has_header(canonical)) {
         if (effective_ts_ns != 0U) {
@@ -504,7 +563,7 @@ Iox2ToRos2Result convert_iox2_to_ros2(std::string_view ros_type, const vbi::MsgH
 
 Ros2ToIox2Result convert_ros2_to_iox2(std::string_view ros_type, const uint8_t* cdr_data,
                                       std::size_t cdr_size, uint64_t seq, uint64_t source_hash,
-                                      uint64_t trace_id_hint) {
+                                      uint64_t trace_id_hint, StampMode stamp_mode) {
     Ros2ToIox2Result res;
     const std::string_view canonical = vbi::cdr::normalize_type_name(ros_type);
     if (canonical.empty() || !vbi::cdr::is_supported_type(canonical)) {
@@ -529,6 +588,9 @@ Ros2ToIox2Result convert_ros2_to_iox2(std::string_view ros_type, const uint8_t* 
             return res;
         }
         sensor_ts_ns = ros_time_to_ns(*stamp);
+        if (stamp_mode == StampMode::Convert) {
+            sensor_ts_ns = vbi::realtime_to_boottime_ns(sensor_ts_ns);
+        }
     }
 
     vbi::MsgHeader hdr{};
@@ -698,10 +760,13 @@ std::size_t BridgeCore::poll_iox2() {
                 continue;
             }
             impl_->iox2_rx.fetch_add(1U, std::memory_order_relaxed);
+            vbi::trace::on_receive(state.route.iox2_topic, hdr);
+            VBI_TRACE_SCOPE("vbi.ros", "bridge_iox2_to_ros2", hdr.trace_id);
 
             const auto payload = sample.payload();
-            auto converted = convert_iox2_to_ros2(state.route.type, hdr, payload.data(),
-                                                  payload.number_of_bytes());
+            auto converted =
+                convert_iox2_to_ros2(state.route.type, hdr, payload.data(),
+                                     payload.number_of_bytes(), impl_->config.stamp_mode);
             if (!converted.ok) {
                 impl_->dropped_invalid.fetch_add(1U, std::memory_order_relaxed);
                 continue;
@@ -745,9 +810,14 @@ bool BridgeCore::on_ros2_message(std::size_t route_index, const uint8_t* cdr_dat
             return false;
         }
         sensor_ts_ns = ros_time_to_ns(*stamp);
+        if (impl_->config.stamp_mode == StampMode::Convert) {
+            sensor_ts_ns = vbi::realtime_to_boottime_ns(sensor_ts_ns);
+        }
     }
 
     const uint64_t seq = state.tx_seq.fetch_add(1U, std::memory_order_relaxed) + 1U;
+    const uint64_t trace_id = make_trace_id(state.bridge_source_hash, seq, sensor_ts_ns);
+    VBI_TRACE_SCOPE("vbi.ros", "bridge_ros2_to_iox2", trace_id);
 
     std::lock_guard<std::mutex> lock(state.pub_mutex);
     auto sample_res = state.pub->loan_slice_uninit(cdr_size);
@@ -767,15 +837,17 @@ bool BridgeCore::on_ros2_message(std::size_t route_index, const uint8_t* cdr_dat
     hdr.seq = seq;
     hdr.sensor_ts_ns = sensor_ts_ns;
     hdr.pub_ts_ns = vbi::now_boottime_ns();
-    hdr.trace_id = make_trace_id(state.bridge_source_hash, seq, sensor_ts_ns);
+    hdr.trace_id = trace_id;
     hdr.source_hash = state.bridge_source_hash;
     hdr.payload_bytes = static_cast<uint32_t>(cdr_size);
 
+    const vbi::MsgHeader hdr_copy = hdr;
     if (!iox2::send(iox2::assume_init(std::move(*sample_res))).has_value()) {
         impl_->dropped_send_failed.fetch_add(1U, std::memory_order_relaxed);
         return false;
     }
 
+    vbi::trace::on_publish(state.route.iox2_topic, hdr_copy);
     impl_->ros2_to_iox2_tx.fetch_add(1U, std::memory_order_relaxed);
     return true;
 }

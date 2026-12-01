@@ -6,10 +6,7 @@ namespace vbi::cdr {
 
 CdrWriter::CdrWriter() { reset(); }
 
-void CdrWriter::reset() {
-    buf_.clear();
-    buf_.insert(buf_.end(), kCdrLeEncapsulation.begin(), kCdrLeEncapsulation.end());
-}
+void CdrWriter::reset() { buf_.assign(kCdrLeEncapsulation.begin(), kCdrLeEncapsulation.end()); }
 
 void CdrWriter::reserve(std::size_t total_bytes) { buf_.reserve(total_bytes); }
 

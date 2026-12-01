@@ -6,7 +6,8 @@ target_include_directories(vbi_bridge_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(vbi_bridge_core PUBLIC
     vbi::meta
-    vbi::cdr)
+    vbi::cdr
+    vbi::trace)
 
 add_library(vbi_fake_rclcpp INTERFACE)
 target_include_directories(vbi_fake_rclcpp INTERFACE

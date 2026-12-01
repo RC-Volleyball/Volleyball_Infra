@@ -102,10 +102,43 @@ def fnv1a_64(data: str | bytes | bytearray | memoryview) -> int:
     return h
 
 
+UNIX_EPOCH_THRESHOLD_NS: int = 1_000_000_000_000_000_000
+
+
 def now_boottime_ns() -> int:
     """Return current CLOCK_BOOTTIME timestamp in nanoseconds (MONOTONIC fallback)."""
     clk = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
     return time.clock_gettime_ns(clk)
+
+
+def now_realtime_ns() -> int:
+    """Return current CLOCK_REALTIME timestamp in nanoseconds."""
+    return time.clock_gettime_ns(time.CLOCK_REALTIME)
+
+
+def boottime_to_realtime_offset_ns() -> int:
+    """Estimate (CLOCK_REALTIME - CLOCK_BOOTTIME) offset in nanoseconds."""
+    bt0 = now_boottime_ns()
+    rt = now_realtime_ns()
+    bt1 = now_boottime_ns()
+    if rt == 0 or bt0 == 0 or bt1 < bt0:
+        return 0
+    bt_mid = bt0 + ((bt1 - bt0) // 2)
+    return rt - bt_mid
+
+
+def boottime_to_realtime_ns(bt_ns: int) -> int:
+    """Convert CLOCK_BOOTTIME nanoseconds to CLOCK_REALTIME nanoseconds."""
+    if bt_ns == 0 or bt_ns >= UNIX_EPOCH_THRESHOLD_NS:
+        return bt_ns
+    return max(0, bt_ns + boottime_to_realtime_offset_ns())
+
+
+def realtime_to_boottime_ns(rt_ns: int) -> int:
+    """Convert CLOCK_REALTIME nanoseconds to CLOCK_BOOTTIME nanoseconds."""
+    if rt_ns == 0 or rt_ns < UNIX_EPOCH_THRESHOLD_NS:
+        return rt_ns
+    return max(0, rt_ns - boottime_to_realtime_offset_ns())
 
 
 def valid_header(header: MsgHeader) -> bool:
