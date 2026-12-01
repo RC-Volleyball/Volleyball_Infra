@@ -24,7 +24,12 @@ target_include_directories(vbi_control_c PUBLIC
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_link_libraries(vbi_control_c PRIVATE vbi::control)
 
-install(TARGETS vbi_control vbi_control_c EXPORT vbiTargets
+add_library(vbi_ipc_c INTERFACE)
+add_library(vbi::ipc_c ALIAS vbi_ipc_c)
+set_target_properties(vbi_ipc_c PROPERTIES EXPORT_NAME ipc_c)
+target_link_libraries(vbi_ipc_c INTERFACE vbi::control_c)
+
+install(TARGETS vbi_control vbi_control_c vbi_ipc_c EXPORT vbiTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

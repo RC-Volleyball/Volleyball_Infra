@@ -27,7 +27,7 @@ if(VBI_ENABLE_TRACING)
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
         "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
     target_link_libraries(vbi_trace
-        PUBLIC vbi::meta
+        PUBLIC vbi::meta_core
         PRIVATE vbi_perfetto_sdk)
     vbi_project_options(vbi_trace)
 
@@ -41,7 +41,7 @@ else()
     target_include_directories(vbi_trace INTERFACE
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
         "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-    target_link_libraries(vbi_trace INTERFACE vbi::meta)
+    target_link_libraries(vbi_trace INTERFACE vbi::meta_core)
 
     install(TARGETS vbi_trace EXPORT vbiTargets)
 endif()

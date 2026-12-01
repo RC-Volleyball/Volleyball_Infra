@@ -21,7 +21,9 @@ if(VBI_MCAP_ENABLE_ZSTD)
     find_library(VBI_ZSTD_LIBRARY NAMES zstd libzstd)
     if(VBI_ZSTD_INCLUDE_DIR AND VBI_ZSTD_LIBRARY)
         target_include_directories(vbi_mcap PRIVATE "${VBI_ZSTD_INCLUDE_DIR}")
-        target_link_libraries(vbi_mcap PRIVATE "${VBI_ZSTD_LIBRARY}")
+        target_link_libraries(vbi_mcap PRIVATE
+            "$<BUILD_INTERFACE:${VBI_ZSTD_LIBRARY}>"
+            "$<INSTALL_INTERFACE:zstd>")
         target_compile_definitions(vbi_mcap PRIVATE VBI_MCAP_HAVE_ZSTD=1)
     else()
         message(WARNING "VBI_MCAP_ENABLE_ZSTD=ON but libzstd not found; building without ZSTD compression")
