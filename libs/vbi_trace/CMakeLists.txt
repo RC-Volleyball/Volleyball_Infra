@@ -5,7 +5,9 @@ if(VBI_ENABLE_TRACING)
 
     add_library(vbi_perfetto_sdk STATIC "${VBI_PERFETTO_SDK}/perfetto.cc")
     add_library(vbi::perfetto_sdk ALIAS vbi_perfetto_sdk)
-    set_target_properties(vbi_perfetto_sdk PROPERTIES EXPORT_NAME perfetto_sdk)
+    set_target_properties(vbi_perfetto_sdk PROPERTIES
+        EXPORT_NAME perfetto_sdk
+        POSITION_INDEPENDENT_CODE ON)
     target_compile_features(vbi_perfetto_sdk PUBLIC cxx_std_17)
     target_include_directories(vbi_perfetto_sdk SYSTEM PUBLIC
         "$<BUILD_INTERFACE:${VBI_PERFETTO_SDK}>")
@@ -16,7 +18,9 @@ if(VBI_ENABLE_TRACING)
 
     add_library(vbi_trace STATIC src/trace.cpp)
     add_library(vbi::trace ALIAS vbi_trace)
-    set_target_properties(vbi_trace PROPERTIES EXPORT_NAME trace)
+    set_target_properties(vbi_trace PROPERTIES
+        EXPORT_NAME trace
+        POSITION_INDEPENDENT_CODE ON)
     target_compile_features(vbi_trace PUBLIC cxx_std_17)
     target_compile_definitions(vbi_trace PUBLIC VBI_TRACING_ENABLED=1)
     target_include_directories(vbi_trace PUBLIC

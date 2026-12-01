@@ -6,9 +6,10 @@ import math
 import struct
 from dataclasses import dataclass, field
 from enum import IntEnum
+from typing import TypeAlias
 
-type BufferLike = bytes | bytearray | memoryview
-type WritableBuffer = bytearray | memoryview
+BufferLike: TypeAlias = bytes | bytearray | memoryview
+WritableBuffer: TypeAlias = bytearray | memoryview
 
 TOPIC_BALL_OBS: str = "/control/ball_obs"
 TOPIC_CHASSIS_STATE: str = "/control/chassis_state"
@@ -60,6 +61,7 @@ class SafetyReason(IntEnum):
     WATCHDOG_TIMEOUT = 4
     FALLBACK_TO_CLASSIC = 5
     CLAMPED = 6
+    STATE_TIMEOUT = 7
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -301,7 +303,16 @@ class SafetyLimits:
     max_accel_wz: float = 8.0
     max_residual_ratio: float = 0.05
     command_timeout_ns: int = 200_000_000
+    state_timeout_ns: int = 200_000_000
     estop_required: bool = True
+    residual_is_normalized: bool = False
+    min_arm_pitch_rad: float = -0.6
+    max_arm_pitch_rad: float = 1.2
+    min_arm_yaw_rad: float = -1.57
+    max_arm_yaw_rad: float = 1.57
+    max_arm_pitch_rate_rad_s: float = 6.0
+    max_arm_yaw_rate_rad_s: float = 6.0
+    strike_min_interval_ns: int = 250_000_000
 
 
 @dataclass(slots=True)
@@ -331,6 +342,16 @@ def _is_finite_limits(limits: SafetyLimits) -> bool:
         and math.isfinite(limits.max_residual_ratio)
         and 0.0 <= limits.max_residual_ratio <= 1.0
         and limits.command_timeout_ns > 0
+        and math.isfinite(limits.min_arm_pitch_rad)
+        and math.isfinite(limits.max_arm_pitch_rad)
+        and limits.min_arm_pitch_rad <= limits.max_arm_pitch_rad
+        and math.isfinite(limits.min_arm_yaw_rad)
+        and math.isfinite(limits.max_arm_yaw_rad)
+        and limits.min_arm_yaw_rad <= limits.max_arm_yaw_rad
+        and math.isfinite(limits.max_arm_pitch_rate_rad_s)
+        and limits.max_arm_pitch_rate_rad_s >= 0.0
+        and math.isfinite(limits.max_arm_yaw_rate_rad_s)
+        and limits.max_arm_yaw_rate_rad_s >= 0.0
     )
 
 
@@ -386,6 +407,10 @@ class SafetyGate:
         self._prev_vx: float = 0.0
         self._prev_vy: float = 0.0
         self._prev_wz: float = 0.0
+        self._prev_arm_pitch_rad: float = 0.0
+        self._prev_arm_yaw_rad: float = 0.0
+        self._has_strike: bool = False
+        self._last_strike_ns: int = 0
         self._latched_fault: bool = False
 
     @property
@@ -404,6 +429,10 @@ class SafetyGate:
         self._prev_vx = 0.0
         self._prev_vy = 0.0
         self._prev_wz = 0.0
+        self._prev_arm_pitch_rad = 0.0
+        self._prev_arm_yaw_rad = 0.0
+        self._has_strike = False
+        self._last_strike_ns = 0
         self._latched_fault = False
 
     def _hard_stop(
@@ -419,6 +448,8 @@ class SafetyGate:
         self._prev_vx = 0.0
         self._prev_vy = 0.0
         self._prev_wz = 0.0
+        self._prev_arm_pitch_rad = 0.0
+        self._prev_arm_yaw_rad = 0.0
         self._prev_ns = now_ns
         self._has_prev = True
         return SafetyOutcome(
@@ -474,6 +505,18 @@ class SafetyGate:
                 estopped=True,
                 faulted=False,
                 timed_out=False,
+            )
+
+        if self._limits.state_timeout_ns > 0 and not _is_fresh(
+            state.stamp_ns, now_ns, self._limits.state_timeout_ns
+        ):
+            return self._hard_stop(
+                cmd.seq,
+                now_ns,
+                SafetyReason.STATE_TIMEOUT,
+                estopped=False,
+                faulted=False,
+                timed_out=True,
             )
 
         active_cmd = cmd
@@ -541,15 +584,29 @@ class SafetyGate:
             max_rvx = self._limits.max_residual_ratio * self._limits.max_vx
             max_rvy = self._limits.max_residual_ratio * self._limits.max_vy
             max_rwz = self._limits.max_residual_ratio * self._limits.max_wz
-            rvx = _clamp(active_cmd.residual_vx, -max_rvx, max_rvx)
-            rvy = _clamp(active_cmd.residual_vy, -max_rvy, max_rvy)
-            rwz = _clamp(active_cmd.residual_wz, -max_rwz, max_rwz)
-            if (
-                rvx != active_cmd.residual_vx
-                or rvy != active_cmd.residual_vy
-                or rwz != active_cmd.residual_wz
-            ):
-                clamped = True
+            if self._limits.residual_is_normalized:
+                nx = _clamp(active_cmd.residual_vx, -1.0, 1.0)
+                ny = _clamp(active_cmd.residual_vy, -1.0, 1.0)
+                nz = _clamp(active_cmd.residual_wz, -1.0, 1.0)
+                if (
+                    nx != active_cmd.residual_vx
+                    or ny != active_cmd.residual_vy
+                    or nz != active_cmd.residual_wz
+                ):
+                    clamped = True
+                rvx = nx * max_rvx
+                rvy = ny * max_rvy
+                rwz = nz * max_rwz
+            else:
+                rvx = _clamp(active_cmd.residual_vx, -max_rvx, max_rvx)
+                rvy = _clamp(active_cmd.residual_vy, -max_rvy, max_rvy)
+                rwz = _clamp(active_cmd.residual_wz, -max_rwz, max_rwz)
+                if (
+                    rvx != active_cmd.residual_vx
+                    or rvy != active_cmd.residual_vy
+                    or rwz != active_cmd.residual_wz
+                ):
+                    clamped = True
             target_vx += rvx
             target_vy += rvy
             target_wz += rwz
@@ -582,6 +639,19 @@ class SafetyGate:
             target_wz = clamped_wz
             clamped = True
 
+        target_pitch = _clamp(
+            active_cmd.arm_pitch_rad,
+            self._limits.min_arm_pitch_rad,
+            self._limits.max_arm_pitch_rad,
+        )
+        target_yaw = _clamp(
+            active_cmd.arm_yaw_rad,
+            self._limits.min_arm_yaw_rad,
+            self._limits.max_arm_yaw_rad,
+        )
+        if target_pitch != active_cmd.arm_pitch_rad or target_yaw != active_cmd.arm_yaw_rad:
+            clamped = True
+
         if self._has_prev:
             dt = float(now_ns - self._prev_ns) * 1e-9 if now_ns > self._prev_ns else 0.0
             max_dxy = self._limits.max_accel_xy * dt
@@ -599,9 +669,38 @@ class SafetyGate:
                 target_wz = self._prev_wz + _clamp(dwz, -max_dwz, max_dwz)
                 clamped = True
 
+            max_dpitch = self._limits.max_arm_pitch_rate_rad_s * dt
+            dpitch = target_pitch - self._prev_arm_pitch_rad
+            if abs(dpitch) > max_dpitch:
+                target_pitch = self._prev_arm_pitch_rad + _clamp(dpitch, -max_dpitch, max_dpitch)
+                clamped = True
+            max_dyaw = self._limits.max_arm_yaw_rate_rad_s * dt
+            dyaw = target_yaw - self._prev_arm_yaw_rad
+            if abs(dyaw) > max_dyaw:
+                target_yaw = self._prev_arm_yaw_rad + _clamp(dyaw, -max_dyaw, max_dyaw)
+                clamped = True
+
+        safe_strike = 0
+        if not used_fallback and active_cmd.strike_trigger != 0:
+            if (
+                not self._has_strike
+                or self._limits.strike_min_interval_ns == 0
+                or (
+                    now_ns >= self._last_strike_ns
+                    and (now_ns - self._last_strike_ns) >= self._limits.strike_min_interval_ns
+                )
+            ):
+                safe_strike = active_cmd.strike_trigger
+                self._has_strike = True
+                self._last_strike_ns = now_ns
+            else:
+                clamped = True
+
         self._prev_vx = target_vx
         self._prev_vy = target_vy
         self._prev_wz = target_wz
+        self._prev_arm_pitch_rad = target_pitch
+        self._prev_arm_yaw_rad = target_yaw
         self._prev_ns = now_ns
         self._has_prev = True
 
@@ -623,9 +722,9 @@ class SafetyGate:
                 residual_vx=rvx,
                 residual_vy=rvy,
                 residual_wz=rwz,
-                arm_pitch_rad=active_cmd.arm_pitch_rad,
-                arm_yaw_rad=active_cmd.arm_yaw_rad,
-                strike_trigger=active_cmd.strike_trigger,
+                arm_pitch_rad=target_pitch,
+                arm_yaw_rad=target_yaw,
+                strike_trigger=safe_strike,
             ),
             clamped=clamped,
             timed_out=used_fallback,

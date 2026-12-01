@@ -10,6 +10,7 @@
 
 #include "vbi/control.hpp"
 #include "vbi/meta.hpp"
+#include "vbi/trace.hpp"
 
 namespace {
 
@@ -23,6 +24,7 @@ struct Options {
     uint64_t steps{200U};
     double duration_sec{0.0};
     double rate_hz{100.0};
+    bool trace{false};
 };
 
 Options parse_args(int argc, char** argv) {
@@ -46,9 +48,11 @@ Options parse_args(int argc, char** argv) {
             opts.duration_sec = std::strtod(next_val("--duration"), nullptr);
         } else if (arg == "--rate-hz") {
             opts.rate_hz = std::max(1.0, std::strtod(next_val("--rate-hz"), nullptr));
+        } else if (arg == "--trace") {
+            opts.trace = true;
         } else if (arg == "--help" || arg == "-h") {
             std::printf("Usage: vbi_rl_controller [--root-path DIR] [--prefix P] "
-                        "[--steps N] [--duration SEC] [--rate-hz HZ]\n");
+                        "[--steps N] [--duration SEC] [--rate-hz HZ] [--trace]\n");
             std::exit(0);
         }
     }
@@ -64,6 +68,11 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 
     const Options opts = parse_args(argc, argv);
+    if (opts.trace) {
+        vbi::trace::TraceOptions topts;
+        topts.in_process = false;
+        (void)vbi::trace::init(topts);
+    }
 
     ControlBusOptions bus_opts;
     bus_opts.root_path = opts.root_path;
@@ -119,6 +128,8 @@ int main(int argc, char** argv) {
             ++state_rx;
         });
 
+        VBI_TRACE_SCOPE("vbi.control", "policy_step", last_trace_id);
+
         ControlCommand raw_cmd{};
         raw_cmd.stamp_ns = now_ns;
         raw_cmd.seq = step + 1U;
@@ -158,11 +169,19 @@ int main(int argc, char** argv) {
         if (cmd_pub.publish(safe.command, now_ns, last_trace_id)) {
             ++cmd_tx;
         }
+        if (opts.trace) {
+            (void)vbi::trace::export_pending();
+        }
 
         ++step;
         if (!bus.wait_ms(period_ms)) {
             break;
         }
+    }
+
+    if (opts.trace) {
+        (void)vbi::trace::export_pending();
+        vbi::trace::shutdown();
     }
 
     std::printf("policy_controller finished: steps=%llu ball_rx=%llu state_rx=%llu "

@@ -181,6 +181,7 @@ TEST(SafetyGateTest, EnforcesEstopAndFaultLatch) {
     SafetyGate gate;
     ChassisState state{};
     const uint64_t t0 = 1000000000ULL;
+    state.stamp_ns = t0;
 
     ControlCommand cmd{};
     cmd.stamp_ns = t0;
@@ -199,6 +200,7 @@ TEST(SafetyGateTest, EnforcesEstopAndFaultLatch) {
 
     state.estop_active = 0U;
     state.fault_flags = 0x04U;
+    state.stamp_ns = t0 + 10000000ULL;
     const auto fault_out = gate.step(cmd, state, t0 + 10000000ULL);
     EXPECT_TRUE(fault_out.faulted);
     EXPECT_TRUE(gate.is_fault_latched());
@@ -208,6 +210,7 @@ TEST(SafetyGateTest, EnforcesEstopAndFaultLatch) {
     // Fault remains latched even after fault_flags clears until reset().
     state.fault_flags = 0U;
     cmd.stamp_ns = t0 + 20000000ULL;
+    state.stamp_ns = cmd.stamp_ns;
     const auto still_latched = gate.step(cmd, state, cmd.stamp_ns);
     EXPECT_TRUE(still_latched.faulted);
     EXPECT_TRUE(gate.is_fault_latched());
@@ -217,6 +220,7 @@ TEST(SafetyGateTest, EnforcesEstopAndFaultLatch) {
     gate.reset();
     EXPECT_FALSE(gate.is_fault_latched());
     cmd.stamp_ns = t0 + 30000000ULL;
+    state.stamp_ns = cmd.stamp_ns;
     const auto recovered = gate.step(cmd, state, cmd.stamp_ns);
     EXPECT_FALSE(recovered.faulted);
     EXPECT_EQ(recovered.reason, SafetyReason::kOk);
@@ -226,6 +230,7 @@ TEST(SafetyGateTest, EnforcesEstopAndFaultLatch) {
 TEST(SafetyGateTest, WatchdogTimeoutAndClassicFallback) {
     SafetyLimits limits;
     limits.command_timeout_ns = 100000000ULL; // 100 ms
+    limits.state_timeout_ns = 100000000ULL;
     SafetyGate gate(limits);
     ChassisState state{};
 
@@ -237,8 +242,9 @@ TEST(SafetyGateTest, WatchdogTimeoutAndClassicFallback) {
     stale_rl.vx = 1.0;
     stale_rl.residual_vx = 0.05;
 
-    // 150 ms later: stale RL cmd with no fallback -> zero velocity
+    // 150 ms later: stale RL cmd with fresh chassis state and no fallback -> zero velocity
     const uint64_t t1 = t0 + 150000000ULL;
+    state.stamp_ns = t1;
     const auto no_fb = gate.step(stale_rl, state, t1, nullptr);
     EXPECT_TRUE(no_fb.timed_out);
     EXPECT_EQ(no_fb.reason, SafetyReason::kWatchdogTimeout);
@@ -259,6 +265,7 @@ TEST(SafetyGateTest, WatchdogTimeoutAndClassicFallback) {
     ControlCommand fresh_classic = stale_classic;
     fresh_classic.stamp_ns = t1 + 50000000ULL; // now = t1 + 100ms (age 50ms <= 100ms)
     const uint64_t t2 = t1 + 100000000ULL;
+    state.stamp_ns = t2;
     const auto ok_fb = gate.step(stale_rl, state, t2, &fresh_classic);
     EXPECT_TRUE(ok_fb.timed_out);
     EXPECT_EQ(ok_fb.reason, SafetyReason::kFallbackToClassic);
@@ -280,6 +287,7 @@ TEST(SafetyGateTest, ClampsFivePercentResidualAndVelocityAndAccel) {
     ChassisState state{};
 
     const uint64_t t0 = 2000000000ULL;
+    state.stamp_ns = t0;
     ControlCommand cmd{};
     cmd.stamp_ns = t0;
     cmd.seq = 1U;
@@ -303,6 +311,7 @@ TEST(SafetyGateTest, ClampsFivePercentResidualAndVelocityAndAccel) {
 
     // Next step 10 ms later asking for step within velocity bounds -> pure accel slew limit
     const uint64_t t1 = t0 + 10000000ULL;
+    state.stamp_ns = t1;
     ControlCommand jump{};
     jump.stamp_ns = t1;
     jump.seq = 2U;
@@ -319,6 +328,7 @@ TEST(SafetyGateTest, ClampsFivePercentResidualAndVelocityAndAccel) {
 
     // 1 second later asking for huge diagonal velocity -> velocity ellipse clamp
     const uint64_t t2 = t1 + 1000000000ULL;
+    state.stamp_ns = t2;
     ControlCommand over_vel{};
     over_vel.stamp_ns = t2;
     over_vel.seq = 3U;
@@ -331,6 +341,81 @@ TEST(SafetyGateTest, ClampsFivePercentResidualAndVelocityAndAccel) {
     EXPECT_LE(std::hypot(out2.command.vx / limits.max_vx, out2.command.vy / limits.max_vy),
               1.0 + 1e-9);
     EXPECT_NEAR(out2.command.wz, limits.max_wz, 1e-9);
+}
+
+TEST(SafetyGateTest, StateTimeoutNormalizedResidualArmClampAndStrikeCooldown) {
+    SafetyLimits limits;
+    limits.max_vx = 2.0;
+    limits.max_vy = 2.0;
+    limits.max_wz = 3.0;
+    limits.max_residual_ratio = 0.05;
+    limits.residual_is_normalized = true;
+    limits.state_timeout_ns = 100000000ULL;
+    limits.min_arm_pitch_rad = -0.5;
+    limits.max_arm_pitch_rad = 1.0;
+    limits.max_arm_pitch_rate_rad_s = 2.0;
+    limits.strike_min_interval_ns = 250000000ULL;
+
+    SafetyGate gate(limits);
+    ChassisState state{};
+    const uint64_t t0 = 4000000000ULL;
+    state.stamp_ns = t0;
+
+    // 1) Normalized residual [-1, 1] maps to +/-5% * max_v, arm pitch clamped to 1.0, strike
+    // allowed
+    ControlCommand cmd{};
+    cmd.stamp_ns = t0;
+    cmd.seq = 1U;
+    cmd.mode = ControlMode::kRlResidual;
+    cmd.vx = 0.5;
+    cmd.residual_vx = 0.5;   // 0.5 * 0.05 * 2.0 = 0.05 m/s
+    cmd.residual_vy = -2.0;  // clamped to -1.0 -> -0.10 m/s
+    cmd.arm_pitch_rad = 2.5; // clamped to 1.0 rad
+    cmd.strike_trigger = 1U;
+
+    const auto out0 = gate.step(cmd, state, t0);
+    EXPECT_TRUE(out0.clamped);
+    EXPECT_NEAR(out0.command.residual_vx, 0.05, 1e-9);
+    EXPECT_NEAR(out0.command.residual_vy, -0.10, 1e-9);
+    EXPECT_NEAR(out0.command.vx, 0.55, 1e-9);
+    EXPECT_NEAR(out0.command.vy, -0.10, 1e-9);
+    EXPECT_NEAR(out0.command.arm_pitch_rad, 1.0, 1e-9);
+    EXPECT_EQ(out0.command.strike_trigger, 1U);
+
+    // 2) 50 ms later: strike rejected during 250 ms cooldown; arm rate clamped (2.0 * 0.05 = 0.1
+    // rad)
+    const uint64_t t1 = t0 + 50000000ULL;
+    state.stamp_ns = t1;
+    cmd.stamp_ns = t1;
+    cmd.seq = 2U;
+    cmd.residual_vy = 0.0;
+    cmd.arm_pitch_rad = -0.4;
+    cmd.strike_trigger = 1U;
+    const auto out1 = gate.step(cmd, state, t1);
+    EXPECT_TRUE(out1.clamped);
+    EXPECT_EQ(out1.command.strike_trigger, 0U);
+    EXPECT_NEAR(out1.command.arm_pitch_rad, 0.9, 1e-9);
+
+    // 3) 300 ms since first strike: cooldown elapsed, strike permitted again
+    const uint64_t t2 = t0 + 300000000ULL;
+    state.stamp_ns = t2;
+    cmd.stamp_ns = t2;
+    cmd.seq = 3U;
+    cmd.arm_pitch_rad = 0.9;
+    const auto out2 = gate.step(cmd, state, t2);
+    EXPECT_EQ(out2.command.strike_trigger, 1U);
+
+    // 4) Stale state feedback (150 ms old > 100 ms limit) with fresh cmd -> kStateTimeout hard stop
+    const uint64_t t3 = t2 + 150000000ULL;
+    cmd.stamp_ns = t3;
+    cmd.seq = 4U;
+    state.stamp_ns = t2;
+    const auto out_stale = gate.step(cmd, state, t3);
+    EXPECT_TRUE(out_stale.timed_out);
+    EXPECT_EQ(out_stale.reason, SafetyReason::kStateTimeout);
+    EXPECT_EQ(out_stale.command.mode, ControlMode::kEstop);
+    EXPECT_DOUBLE_EQ(out_stale.command.vx, 0.0);
+    EXPECT_EQ(out_stale.command.strike_trigger, 0U);
 }
 
 TEST(ControlBusIpcTest, TwoProcessRoundtripZeroCopy) {

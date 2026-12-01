@@ -23,3 +23,5 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(
     NAME vbi_control_py_test
     COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}" -p "test_*.py" -v)
+set_tests_properties(vbi_control_py_test PROPERTIES
+    ENVIRONMENT "VBI_CONTROL_C_LIB=$<TARGET_FILE:vbi_control_c>")

@@ -12,6 +12,7 @@
 #include "vbi/control.hpp"
 #include "vbi/iox2_meta.hpp"
 #include "vbi/meta.hpp"
+#include "vbi/trace.hpp"
 
 namespace vbi::control {
 
@@ -49,8 +50,9 @@ template <typename T> class PodPublisher {
     static_assert(std::is_trivially_copyable<T>::value, "T must be trivially copyable");
     static_assert(std::is_standard_layout<T>::value, "T must have standard layout");
 
-    PodPublisher(RawPublisher<iox2::ServiceType::Ipc> pub, uint64_t source_hash) noexcept
-        : pub_(std::move(pub)), source_hash_(source_hash) {}
+    PodPublisher(RawPublisher<iox2::ServiceType::Ipc> pub, uint64_t source_hash,
+                 std::string topic = {}) noexcept
+        : pub_(std::move(pub)), source_hash_(source_hash), topic_(std::move(topic)) {}
 
     /// Loan uninitialized SHM sample, populate in-place via writer(T&), and send with zero extra
     /// copies.
@@ -74,7 +76,14 @@ template <typename T> class PodPublisher {
         hdr.pub_ts_ns = pub_ts;
         hdr.trace_id = (trace_id != 0U) ? trace_id : hdr.seq;
         hdr.source_hash = source_hash_;
-        return iox2::send(iox2::assume_init(std::move(*loaned))).has_value();
+        const vbi::MsgHeader hdr_copy = hdr;
+        if (!iox2::send(iox2::assume_init(std::move(*loaned))).has_value()) {
+            return false;
+        }
+        if (!topic_.empty()) {
+            vbi::trace::on_publish(topic_, hdr_copy);
+        }
+        return true;
     }
 
     bool publish(const T& value, uint64_t sensor_ts_ns = 0U, uint64_t trace_id = 0U) {
@@ -87,6 +96,7 @@ template <typename T> class PodPublisher {
     RawPublisher<iox2::ServiceType::Ipc> pub_;
     uint64_t source_hash_{0U};
     uint64_t seq_{0U};
+    std::string topic_;
 };
 
 /// Zero-copy POD subscriber backed by native iceoryx2 Slice<uint8_t> + vbi::MsgHeader.
@@ -95,8 +105,9 @@ template <typename T> class PodSubscriber {
     static_assert(std::is_trivially_copyable<T>::value, "T must be trivially copyable");
     static_assert(std::is_standard_layout<T>::value, "T must have standard layout");
 
-    explicit PodSubscriber(RawSubscriber<iox2::ServiceType::Ipc> sub) noexcept
-        : sub_(std::move(sub)) {}
+    explicit PodSubscriber(RawSubscriber<iox2::ServiceType::Ipc> sub,
+                           std::string topic = {}) noexcept
+        : sub_(std::move(sub)), topic_(std::move(topic)) {}
 
     [[nodiscard]] auto receive_raw()
         -> iox2::bb::Expected<iox2::bb::Optional<RawSample<iox2::ServiceType::Ipc>>,
@@ -118,6 +129,9 @@ template <typename T> class PodSubscriber {
             if (!vbi::valid_header(hdr) || pod == nullptr || hdr.payload_bytes < sizeof(T)) {
                 continue;
             }
+            if (!topic_.empty()) {
+                vbi::trace::on_receive(topic_, hdr);
+            }
             on_sample(hdr, *pod);
             ++count;
         }
@@ -135,11 +149,15 @@ template <typename T> class PodSubscriber {
         if (!vbi::valid_header(hdr) || pod == nullptr || hdr.payload_bytes < sizeof(T)) {
             return std::nullopt;
         }
+        if (!topic_.empty()) {
+            vbi::trace::on_receive(topic_, hdr);
+        }
         return std::make_pair(hdr, *pod);
     }
 
   private:
     RawSubscriber<iox2::ServiceType::Ipc> sub_;
+    std::string topic_;
 };
 
 /// Create an iceoryx2 IPC node with optional custom root_path and node_name.
@@ -165,7 +183,7 @@ class ControlBus {
                        .allocation_strategy(iox2::AllocationStrategy::PowerOfTwo)
                        .create()
                        .value();
-        return PodPublisher<T>(std::move(pub), source_hash_);
+        return PodPublisher<T>(std::move(pub), source_hash_, resolved);
     }
 
     template <typename T>
@@ -174,7 +192,7 @@ class ControlBus {
         const std::string resolved = resolve_topic(topic);
         auto svc = vbi::open_or_create_pub_sub(node_, resolved, desc, opts_.pub_sub_opts).value();
         auto sub = svc.subscriber_builder().create().value();
-        return PodSubscriber<T>(std::move(sub));
+        return PodSubscriber<T>(std::move(sub), resolved);
     }
 
     auto open_ball_obs_pub() -> PodPublisher<BallObservation3D>;

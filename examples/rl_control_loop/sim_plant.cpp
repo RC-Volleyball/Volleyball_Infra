@@ -10,6 +10,7 @@
 
 #include "vbi/control.hpp"
 #include "vbi/meta.hpp"
+#include "vbi/trace.hpp"
 
 namespace {
 
@@ -23,6 +24,7 @@ struct Options {
     uint64_t steps{200U};
     double duration_sec{0.0};
     double rate_hz{100.0};
+    bool trace{false};
 };
 
 Options parse_args(int argc, char** argv) {
@@ -46,9 +48,11 @@ Options parse_args(int argc, char** argv) {
             opts.duration_sec = std::strtod(next_val("--duration"), nullptr);
         } else if (arg == "--rate-hz") {
             opts.rate_hz = std::max(1.0, std::strtod(next_val("--rate-hz"), nullptr));
+        } else if (arg == "--trace") {
+            opts.trace = true;
         } else if (arg == "--help" || arg == "-h") {
             std::printf("Usage: vbi_rl_sim_plant [--root-path DIR] [--prefix P] "
-                        "[--steps N] [--duration SEC] [--rate-hz HZ]\n");
+                        "[--steps N] [--duration SEC] [--rate-hz HZ] [--trace]\n");
             std::exit(0);
         }
     }
@@ -79,6 +83,11 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 
     const Options opts = parse_args(argc, argv);
+    if (opts.trace) {
+        vbi::trace::TraceOptions topts;
+        topts.in_process = false;
+        (void)vbi::trace::init(topts);
+    }
 
     ControlBusOptions bus_opts;
     bus_opts.root_path = opts.root_path;
@@ -118,6 +127,9 @@ int main(int argc, char** argv) {
             break;
         }
 
+        const uint64_t trace_id = (step + 1U) * 100U;
+        VBI_TRACE_SCOPE("vbi.control", "sim_plant_step", trace_id);
+
         cmd_sub.drain_zero_copy([&](const vbi::MsgHeader& /*hdr*/, const ControlCommand& cmd) {
             latest_cmd = cmd;
             has_cmd = true;
@@ -129,6 +141,7 @@ int main(int argc, char** argv) {
             effective_cmd.mode = ControlMode::kClassic;
             effective_cmd.stamp_ns = now_ns;
         }
+        state.stamp_ns = now_ns;
         const SafetyOutcome gated = plant_gate.step(effective_cmd, state, now_ns);
 
         state.vx = gated.command.vx;
@@ -144,7 +157,6 @@ int main(int argc, char** argv) {
         state.seq = step + 1U;
 
         const double sim_t = static_cast<double>(step) * dt;
-        const uint64_t trace_id = (step + 1U) * 100U;
 
         (void)ball_pub.publish_in_place(
             [&](BallObservation3D& ball) {
@@ -165,12 +177,20 @@ int main(int argc, char** argv) {
             },
             now_ns, trace_id);
 
-        (void)state_pub.publish(state, now_ns, trace_id + 1U);
+        (void)state_pub.publish(state, now_ns, trace_id);
+        if (opts.trace) {
+            (void)vbi::trace::export_pending();
+        }
 
         ++step;
         if (!bus.wait_ms(period_ms)) {
             break;
         }
+    }
+
+    if (opts.trace) {
+        (void)vbi::trace::export_pending();
+        vbi::trace::shutdown();
     }
 
     std::printf("sim_plant finished: steps=%llu cmd_rx=%llu pos=(%.3f, %.3f, %.3f)\n",

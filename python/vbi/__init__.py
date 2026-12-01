@@ -1,4 +1,4 @@
-"""VBI Toolkit v2 Python metadata utilities."""
+"""VBI Toolkit v2 Python metadata, tracing, control, and native IPC utilities."""
 
 from vbi.meta import (
     ATTR_ENCODING,
@@ -13,9 +13,12 @@ from vbi.meta import (
     MSG_VERSION,
     MsgHeader,
     ServiceDescriptor,
+    boottime_to_realtime_ns,
     fnv1a_64,
     now_boottime_ns,
+    now_realtime_ns,
     pack_header,
+    realtime_to_boottime_ns,
     unpack_header,
     valid_header,
 )
@@ -33,9 +36,12 @@ __all__ = [
     "MSG_VERSION",
     "MsgHeader",
     "ServiceDescriptor",
+    "boottime_to_realtime_ns",
     "fnv1a_64",
     "now_boottime_ns",
+    "now_realtime_ns",
     "pack_header",
+    "realtime_to_boottime_ns",
     "unpack_header",
     "valid_header",
 ]

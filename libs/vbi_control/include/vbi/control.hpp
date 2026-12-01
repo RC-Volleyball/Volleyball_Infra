@@ -150,7 +150,16 @@ struct SafetyLimits {
     double max_accel_wz{8.0};
     double max_residual_ratio{0.05};
     uint64_t command_timeout_ns{200000000ULL};
+    uint64_t state_timeout_ns{200000000ULL};
     bool estop_required{true};
+    bool residual_is_normalized{false};
+    double min_arm_pitch_rad{-0.6};
+    double max_arm_pitch_rad{1.2};
+    double min_arm_yaw_rad{-1.57};
+    double max_arm_yaw_rad{1.57};
+    double max_arm_pitch_rate_rad_s{6.0};
+    double max_arm_yaw_rate_rad_s{6.0};
+    uint64_t strike_min_interval_ns{250000000ULL};
 };
 
 enum class SafetyReason : uint8_t {
@@ -161,6 +170,7 @@ enum class SafetyReason : uint8_t {
     kWatchdogTimeout = 4U,
     kFallbackToClassic = 5U,
     kClamped = 6U,
+    kStateTimeout = 7U,
 };
 
 constexpr const char* safety_reason_str(SafetyReason reason) noexcept {
@@ -179,6 +189,8 @@ constexpr const char* safety_reason_str(SafetyReason reason) noexcept {
         return "fallback_to_classic";
     case SafetyReason::kClamped:
         return "clamped";
+    case SafetyReason::kStateTimeout:
+        return "state_timeout";
     }
     return "unknown";
 }
@@ -192,7 +204,7 @@ struct SafetyOutcome {
     SafetyReason reason{SafetyReason::kOk};
 };
 
-/// Pure, deterministic velocity/residual/watchdog/accel safety gate.
+/// Pure, deterministic velocity/residual/watchdog/accel/arm safety gate.
 class SafetyGate {
   public:
     SafetyGate() noexcept = default;
@@ -215,6 +227,10 @@ class SafetyGate {
     double prev_vx_{0.0};
     double prev_vy_{0.0};
     double prev_wz_{0.0};
+    double prev_arm_pitch_rad_{0.0};
+    double prev_arm_yaw_rad_{0.0};
+    bool has_strike_{false};
+    uint64_t last_strike_ns_{0U};
     bool latched_fault_{false};
 };
 

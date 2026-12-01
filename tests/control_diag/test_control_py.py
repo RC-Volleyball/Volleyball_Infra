@@ -150,8 +150,8 @@ class ControlWireTests(unittest.TestCase):
 class SafetyGateParityTests(unittest.TestCase):
     def test_nan_rejection_and_estop_and_fault_latch(self) -> None:
         gate = SafetyGate()
-        state = ChassisState()
         now = 1_000_000_000
+        state = ChassisState(stamp_ns=now)
 
         nan_cmd = ControlCommand(
             stamp_ns=now, seq=1, mode=ControlMode.CLASSIC, vx=math.nan, strike_trigger=1
@@ -170,12 +170,14 @@ class SafetyGateParityTests(unittest.TestCase):
 
         state.estop_active = False
         state.fault_flags = 1
+        state.stamp_ns = now + 10_000_000
         out_fault = gate.step(ok_cmd, state, now + 10_000_000)
         self.assertTrue(out_fault.faulted)
         self.assertTrue(gate.is_fault_latched())
         self.assertEqual(out_fault.reason, SafetyReason.FAULT_LATCHED)
 
         state.fault_flags = 0
+        state.stamp_ns = now + 20_000_000
         still_latched = gate.step(
             ControlCommand(stamp_ns=now + 20_000_000, seq=3, mode=ControlMode.CLASSIC, vx=1.0),
             state,
@@ -186,6 +188,7 @@ class SafetyGateParityTests(unittest.TestCase):
 
         gate.reset()
         self.assertFalse(gate.is_fault_latched())
+        state.stamp_ns = now + 30_000_000
         recovered = gate.step(
             ControlCommand(stamp_ns=now + 30_000_000, seq=4, mode=ControlMode.CLASSIC, vx=1.0),
             state,
@@ -203,10 +206,11 @@ class SafetyGateParityTests(unittest.TestCase):
             max_accel_wz=8.0,
             max_residual_ratio=0.05,
             command_timeout_ns=100_000_000,
+            state_timeout_ns=100_000_000,
         )
         gate = SafetyGate(limits)
-        state = ChassisState()
         t0 = 2_000_000_000
+        state = ChassisState(stamp_ns=t0)
 
         cmd = ControlCommand(
             stamp_ns=t0,
@@ -227,6 +231,7 @@ class SafetyGateParityTests(unittest.TestCase):
         self.assertAlmostEqual(out0.command.wz, 0.55)
 
         t1 = t0 + 10_000_000
+        state.stamp_ns = t1
         jump = ControlCommand(stamp_ns=t1, seq=2, mode=ControlMode.CLASSIC, vx=1.8, vy=0.15, wz=2.0)
         out1 = gate.step(jump, state, t1)
         self.assertTrue(out1.clamped)
@@ -235,6 +240,7 @@ class SafetyGateParityTests(unittest.TestCase):
         self.assertAlmostEqual(out1.command.wz, 0.63)
 
         t2 = t1 + 1_000_000_000
+        state.stamp_ns = t2
         over_vel = ControlCommand(
             stamp_ns=t2, seq=3, mode=ControlMode.CLASSIC, vx=4.0, vy=2.0, wz=10.0
         )
@@ -247,6 +253,7 @@ class SafetyGateParityTests(unittest.TestCase):
         self.assertAlmostEqual(out2.command.wz, limits.max_wz)
 
         t3 = t2 + 500_000_000
+        state.stamp_ns = t3
         fresh_fb = ControlCommand(
             stamp_ns=t3 - 20_000_000, seq=4, mode=ControlMode.CLASSIC, vx=0.9
         )
@@ -254,6 +261,62 @@ class SafetyGateParityTests(unittest.TestCase):
         self.assertTrue(out_fb.timed_out)
         self.assertEqual(out_fb.reason, SafetyReason.FALLBACK_TO_CLASSIC)
         self.assertAlmostEqual(out_fb.command.vx, 0.9)
+
+    def test_state_timeout_normalized_residual_arm_and_strike(self) -> None:
+        limits = SafetyLimits(
+            max_vx=2.0,
+            max_vy=2.0,
+            max_wz=3.0,
+            max_residual_ratio=0.05,
+            residual_is_normalized=True,
+            state_timeout_ns=100_000_000,
+            min_arm_pitch_rad=-0.5,
+            max_arm_pitch_rad=1.0,
+            max_arm_pitch_rate_rad_s=2.0,
+            strike_min_interval_ns=250_000_000,
+        )
+        gate = SafetyGate(limits)
+        t0 = 4_000_000_000
+        state = ChassisState(stamp_ns=t0)
+
+        cmd = ControlCommand(
+            stamp_ns=t0,
+            seq=1,
+            mode=ControlMode.RL_RESIDUAL,
+            vx=0.5,
+            residual_vx=0.5,
+            residual_vy=-2.0,
+            arm_pitch_rad=2.5,
+            strike_trigger=1,
+        )
+        out0 = gate.step(cmd, state, t0)
+        self.assertTrue(out0.clamped)
+        self.assertAlmostEqual(out0.command.residual_vx, 0.05)
+        self.assertAlmostEqual(out0.command.residual_vy, -0.10)
+        self.assertAlmostEqual(out0.command.arm_pitch_rad, 1.0)
+        self.assertEqual(out0.command.strike_trigger, 1)
+
+        t1 = t0 + 50_000_000
+        state.stamp_ns = t1
+        cmd = ControlCommand(
+            stamp_ns=t1,
+            seq=2,
+            mode=ControlMode.RL_RESIDUAL,
+            vx=0.5,
+            arm_pitch_rad=-0.4,
+            strike_trigger=1,
+        )
+        out1 = gate.step(cmd, state, t1)
+        self.assertEqual(out1.command.strike_trigger, 0)
+        self.assertAlmostEqual(out1.command.arm_pitch_rad, 0.9)
+
+        t2 = t1 + 150_000_000
+        cmd.stamp_ns = t2
+        state.stamp_ns = t0
+        out_stale = gate.step(cmd, state, t2)
+        self.assertTrue(out_stale.timed_out)
+        self.assertEqual(out_stale.reason, SafetyReason.STATE_TIMEOUT)
+        self.assertEqual(out_stale.command.mode, ControlMode.ESTOP)
 
 
 if __name__ == "__main__":
