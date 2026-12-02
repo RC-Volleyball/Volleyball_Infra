@@ -1,0 +1,23 @@
+# Locked third-party dependencies for Volleyball_Infra (vbi-sdk).
+# Modifying this file rotates CI dependency caches cleanly.
+
+ICEORYX2_REPO="https://github.com/eclipse-iceoryx/iceoryx2.git"
+ICEORYX2_COMMIT="135d09dd8b29f321f1725920d434864c4e512378"
+RUST_TOOLCHAIN="1.98.0"
+
+GTEST_REPO="https://github.com/google/googletest.git"
+GTEST_COMMIT="52eb8108c5bdec04579160ae17225d66034bd723"
+
+NLOHMANN_JSON_VERSION="3.12.0"
+NLOHMANN_JSON_URL="https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
+NLOHMANN_JSON_SHA256="aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63"
+
+PERFETTO_VERSION="v59.1"
+PERFETTO_SDK_URL="https://github.com/google/perfetto/releases/download/v59.1/perfetto-cpp-sdk-src.zip"
+PERFETTO_SDK_SHA256="79951246078ea0406eb4c7c6bb71dbbc31849d5dc13de2c0697995c7acfd0b04"
+
+PERFETTO_AMD64_URL="https://github.com/google/perfetto/releases/download/v59.1/linux-amd64.zip"
+PERFETTO_AMD64_SHA256="7deb8c2572c6ae7ec80cd719d388041079827b0c44a1659694d5d88faa4f501e"
+
+PERFETTO_ARM64_URL="https://github.com/google/perfetto/releases/download/v59.1/linux-arm64.zip"
+PERFETTO_ARM64_SHA256="8f59e2cf7197c8de388ab4765a650eaf1774a405b1753c54a9741910b6f11350"
