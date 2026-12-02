@@ -53,7 +53,7 @@ python3 -m unittest discover -s tests/control_diag -p "test_*.py" -v
 - `vbi-trace`: capture `.pftrace`, query latency flows, and render HTML (`docs/trace.md`).
 - `vbi-bridge-sim` / `vbi-bridge`: route CDR topics between `iceoryx2` and ROS 2 (`docs/ros-bridge.md`).
 - `vbi-sys` / `vbi-diag`: publish `/sys/stats` and inspect SHM/topics/nodes (`docs/diag.md`).
-- Install via `dpkg -i vbi-sdk_2.2.0_amd64.deb` + `source /opt/vbi/setup.bash`, or `cmake --install` + `find_package(vbi CONFIG REQUIRED)` (`vbi::meta_core`, `vbi::meta`, `vbi::mcap`, `vbi::cdr`, `vbi::trace`, `vbi::control`, `vbi::control_c`, `vbi::ipc_c`).
+- Install `amd64`/`arm64` SDK via `./packaging/install.sh` (or `sudo apt install ./vbi-sdk_*.deb`) for zero-`source` CLIs and Python, then `source /opt/vbi/setup.bash` for `find_package(vbi CONFIG REQUIRED)` (`docs/sdk-packaging.md`).
 
 ## Documentation
 

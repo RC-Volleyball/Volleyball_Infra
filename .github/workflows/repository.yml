@@ -2,72 +2,173 @@ name: vbi-ci
 
 on:
   push:
+    branches:
+      - '**'
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: vbi-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-test:
+  lint:
+    name: Lint, Types, Format & Docs
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      RUSTUP_TOOLCHAIN: 1.98.0
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install build tools
+
+      - name: Install lint and format tools
+        run: python3 -m pip install --no-cache-dir ruff==0.14.4 mypy==1.18.2 clang-format==21.1.8
+
+      - name: Check VERSION, scripts, and doc line budgets
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libssl-dev libzstd-dev
-      - name: Fetch offline dependencies
+          set -euo pipefail
+          ver="$(tr -d '[:space:]' < VERSION)"
+          echo "VERSION=${ver}"
+          [[ "${ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          bash -n packaging/*.sh
+          max_lines=85
+          while IFS= read -r doc; do
+            lines="$(wc -l < "${doc}")"
+            echo "${doc}: ${lines} lines"
+            if [ "${lines}" -gt "${max_lines}" ]; then
+              echo "ERROR: ${doc} exceeds ${max_lines} lines (${lines})" >&2
+              exit 1
+            fi
+          done < <(find docs -maxdepth 1 -name '*.md' | sort)
+          sdk_lines="$(wc -l < docs/sdk-packaging.md)"
+          if [ "${sdk_lines}" -gt 65 ]; then
+            echo "ERROR: docs/sdk-packaging.md exceeds 65 lines (${sdk_lines})" >&2
+            exit 1
+          fi
+          readme_lines="$(wc -l < README.md)"
+          echo "README.md: ${readme_lines} lines"
+          if [ "${readme_lines}" -gt "${max_lines}" ]; then
+            echo "ERROR: README.md exceeds ${max_lines} lines (${readme_lines})" >&2
+            exit 1
+          fi
+
+      - name: Run Ruff and Mypy
         run: |
-          mkdir -p build/deps
-          git clone --filter=blob:none https://github.com/eclipse-iceoryx/iceoryx2.git build/deps/iceoryx2-135d09dd
-          git -C build/deps/iceoryx2-135d09dd switch --detach 135d09dd8b29f321f1725920d434864c4e512378
-          git clone --filter=blob:none https://github.com/google/googletest.git build/deps/googletest-52eb8108
-          git -C build/deps/googletest-52eb8108 switch --detach 52eb8108c5bdec04579160ae17225d66034bd723
-          mkdir -p build/deps/nlohmann-3.12.0/nlohmann
-          curl --fail --location --silent --show-error \
-            --output build/deps/nlohmann-3.12.0/nlohmann/json.hpp \
-            https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp
-      - name: Build iceoryx2-cxx provider
-        env:
-          CARGO_HOME: ${{ github.workspace }}/build/cargo-home
-          CARGO_TARGET_DIR: ${{ github.workspace }}/build/provider-rust
+          ruff check python tools examples tests
+          mypy --config-file pyproject.toml python tools examples tests
+
+      - name: Run clang-format check
         run: |
-          cargo build --release --package iceoryx2-ffi-c \
-            --manifest-path build/deps/iceoryx2-135d09dd/Cargo.toml
-          cmake -S build/deps/iceoryx2-135d09dd/iceoryx2-cmake-modules -B build/provider-cmake/modules -G Ninja \
-            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/build/provider-install" -DCMAKE_BUILD_TYPE=Release
-          cmake --install build/provider-cmake/modules
-          cmake -S build/deps/iceoryx2-135d09dd/iceoryx2-c -B build/provider-cmake/c -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/build/provider-install" \
-            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/build/provider-install" -DBUILD_TESTING=OFF \
-            -DRUST_BUILD_ARTIFACT_PATH="$CARGO_TARGET_DIR/release"
-          cmake --build build/provider-cmake/c --parallel
-          cmake --install build/provider-cmake/c
-          cmake -S build/deps/iceoryx2-135d09dd/iceoryx2-bb/cxx -B build/provider-cmake/bb -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DBUILD_TESTING=OFF \
-            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/build/provider-install" \
-            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/build/provider-install"
-          cmake --build build/provider-cmake/bb --parallel
-          cmake --install build/provider-cmake/bb
-          cmake -S build/deps/iceoryx2-135d09dd/iceoryx2-cxx -B build/provider-cmake/cxx -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DBUILD_TESTING=OFF \
-            -DIOX2_FEATURE_FLATBUFFERS=OFF \
-            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/build/provider-install" \
-            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/build/provider-install"
-          cmake --build build/provider-cmake/cxx --parallel
-          cmake --install build/provider-cmake/cxx
-      - name: Configure, build, and test
+          find libs tools tests examples -type f \
+            \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.c' \) \
+            -exec clang-format --dry-run --Werror {} +
+
+  jammy-sdk:
+    name: Jammy Humble (${{ matrix.arch }})
+    needs: lint
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    container:
+      image: ros:humble-ros-base-jammy
+      options: --shm-size=1g
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & ROS 2 dependencies
         run: |
-          cmake --preset vbi-v2-release
-          cmake --build --preset vbi-v2-release
-          ctest --preset vbi-v2-release --output-on-failure
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git curl ca-certificates unzip pkg-config \
+            libssl-dev libzstd-dev python3-venv python3-pip \
+            ros-humble-sensor-msgs ros-humble-std-msgs
+
+      - name: Restore third-party dependency cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/provider-install
+            build/deps
+            build/m1-tools
+          key: vbi-deps-jammy-${{ matrix.arch }}-${{ hashFiles('packaging/deps.lock') }}
+
+      - name: Bootstrap locked dependencies
+        run: ./packaging/bootstrap_deps.sh --arch "${{ matrix.arch }}"
+
+      - name: Set dev Debian package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_ver="$(tr -d '[:space:]' < VERSION)"
+          stamp="$(date -u +%Y%m%d)"
+          short_sha="${GITHUB_SHA:0:7}"
+          echo "VBI_BASE_VERSION=${base_ver}" >> "${GITHUB_ENV}"
+          echo "VBI_DEB_VERSION_OVERRIDE=${base_ver}~dev.${stamp}.g${short_sha}~jammy" >> "${GITHUB_ENV}"
+
+      - name: Build, test, and package vbi-sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          set -u
+          mkdir -p "build/out-${{ matrix.arch }}"
+          VBI_DEB_BUILD_DIR="build/deb-${{ matrix.arch }}" \
+          VBI_DEB_OUT_DIR="build/out-${{ matrix.arch }}" \
+          VBI_DEB_DISTRO=jammy \
+          VBI_ENABLE_ROS2=ON \
+            ./packaging/build_deb.sh
+
+      - name: Run Python unit tests against built libvbi_control_c.so
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="${PWD}:${PWD}/python:${PWD}/tools/vbi_trace"
+          export VBI_CONTROL_C_LIB="${PWD}/build/deb-${{ matrix.arch }}/libs/vbi_control/libvbi_control_c.so"
           python3 -m unittest discover -s tests/meta -p "test_*.py" -v
           python3 -m unittest discover -s tests/trace -p "test_*.py" -v
           python3 -m unittest discover -s tests/control_diag -p "test_*.py" -v
+
+      - name: Verify installed .deb & portable .tar.gz
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./packaging/verify_deb.sh \
+            --deb "build/out-${{ matrix.arch }}"/vbi-sdk_*_"${{ matrix.arch }}".deb \
+            --tgz "build/out-${{ matrix.arch }}"/vbi-sdk_*_"${{ matrix.arch }}".tar.gz \
+            --expect-version "${VBI_BASE_VERSION}" \
+            --expect-ros2 1 \
+            --test-remove 1
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vbi-failure-jammy-${{ matrix.arch }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            build/deb-${{ matrix.arch }}/CMakeCache.txt
+            build/deb-${{ matrix.arch }}/Testing/Temporary/LastTest.log
+            build/deb-${{ matrix.arch }}/build-receipt*.json
+            build/out-${{ matrix.arch }}/*
+
+      - name: Upload CI SDK packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: vbi-sdk-jammy-${{ matrix.arch }}
+          retention-days: 14
+          path: build/out-${{ matrix.arch }}/*

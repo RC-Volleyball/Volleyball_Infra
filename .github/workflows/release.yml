@@ -1,0 +1,230 @@
+name: vbi-release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify release packages without publishing GitHub Release
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    name: Validate Version & Tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      deb_version: ${{ steps.meta.outputs.deb_version }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify VERSION and release tag alignment
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(tr -d '[:space:]' < VERSION)"
+          if ! [[ "${ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid VERSION format: ${ver}" >&2
+            exit 1
+          fi
+          tag="v${ver}"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_NAME}" != "${tag}" ]; then
+            echo "Git tag '${GITHUB_REF_NAME}' must match VERSION '${tag}'" >&2
+            exit 1
+          fi
+          should_publish="false"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] || [ "${{ inputs.dry_run }}" = "false" ]; then
+            should_publish="true"
+          fi
+          {
+            echo "version=${ver}"
+            echo "tag=${tag}"
+            echo "deb_version=${ver}-1~jammy"
+            echo "should_publish=${should_publish}"
+          } >> "${GITHUB_OUTPUT}"
+
+  package:
+    name: Package & Verify (${{ matrix.arch }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    container:
+      image: ros:humble-ros-base-jammy
+      options: --shm-size=1g
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & ROS 2 dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git curl ca-certificates unzip pkg-config \
+            libssl-dev libzstd-dev python3-venv python3-pip \
+            ros-humble-sensor-msgs ros-humble-std-msgs
+
+      - name: Restore third-party dependency cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/provider-install
+            build/deps
+            build/m1-tools
+          key: vbi-deps-jammy-${{ matrix.arch }}-${{ hashFiles('packaging/deps.lock') }}
+
+      - name: Bootstrap locked dependencies
+        run: ./packaging/bootstrap_deps.sh --arch "${{ matrix.arch }}"
+
+      - name: Build, test, and package release .deb & .tar.gz
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          set -u
+          VBI_DEB_BUILD_DIR="build/rel-${{ matrix.arch }}" \
+          VBI_DEB_OUT_DIR="build/out-${{ matrix.arch }}" \
+          VBI_DEB_DISTRO=jammy \
+          VBI_DEB_REVISION=1 \
+          VBI_ENABLE_ROS2=ON \
+            ./packaging/build_deb.sh
+
+      - name: Run Python unit tests against built libvbi_control_c.so
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="${PWD}:${PWD}/python:${PWD}/tools/vbi_trace"
+          export VBI_CONTROL_C_LIB="${PWD}/build/rel-${{ matrix.arch }}/libs/vbi_control/libvbi_control_c.so"
+          python3 -m unittest discover -s tests/meta -p "test_*.py" -v
+          python3 -m unittest discover -s tests/trace -p "test_*.py" -v
+          python3 -m unittest discover -s tests/control_diag -p "test_*.py" -v
+
+      - name: Run clean container installation & ROS 2 verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./packaging/verify_deb.sh \
+            --deb "build/out-${{ matrix.arch }}/vbi-sdk_${{ needs.validate.outputs.deb_version }}_${{ matrix.arch }}.deb" \
+            --tgz "build/out-${{ matrix.arch }}/vbi-sdk_${{ needs.validate.outputs.deb_version }}_${{ matrix.arch }}.tar.gz" \
+            --expect-version "${{ needs.validate.outputs.version }}" \
+            --expect-ros2 1 \
+            --test-remove 1
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vbi-release-failure-${{ matrix.arch }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            build/rel-${{ matrix.arch }}/CMakeCache.txt
+            build/rel-${{ matrix.arch }}/Testing/Temporary/LastTest.log
+            build/out-${{ matrix.arch }}/*
+
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.arch }}
+          retention-days: 7
+          path: |
+            build/out-${{ matrix.arch }}/vbi-sdk_*.deb
+            build/out-${{ matrix.arch }}/vbi-sdk_*.tar.gz
+            build/out-${{ matrix.arch }}/build-receipt-*.json
+
+  publish:
+    name: Publish Atomic GitHub Release
+    needs: [validate, package]
+    if: needs.validate.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download verified architecture assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate combined checksums and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.validate.outputs.version }}"
+          deb_ver="${{ needs.validate.outputs.deb_version }}"
+          cd dist
+          for arch in amd64 arm64; do
+            test -f "vbi-sdk_${deb_ver}_${arch}.deb"
+            test -f "vbi-sdk_${deb_ver}_${arch}.tar.gz"
+            test -f "build-receipt-${arch}.json"
+          done
+          sha256sum vbi-sdk_*.deb vbi-sdk_*.tar.gz build-receipt-*.json > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          python3 - "${ver}" "${deb_ver}" "${{ github.repository }}" <<'PYEOF'
+          import pathlib, sys
+          ver, deb_ver, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          text = "\n".join([
+              f"## VBI SDK `v{ver}` (Ubuntu 22.04 Jammy + ROS 2 Humble)",
+              "",
+              "Self-contained `iceoryx2` + Perfetto + MCAP + ROS 2 bridge + safety control toolchain installed into `/opt/vbi` (zero-`source` CLI tools under `/usr/bin` and system Python 3 integration).",
+              "",
+              "### One-Click Install (`amd64` / `arm64`)",
+              "```bash",
+              f"curl -fsSL https://raw.githubusercontent.com/{repo}/v{ver}/packaging/install.sh | bash -s -- --version {ver}",
+              "```",
+              "",
+              "### Manual Verified Install",
+              "```bash",
+              "sha256sum -c SHA256SUMS.txt --ignore-missing",
+              f"sudo apt-get update && sudo apt-get install -y ./vbi-sdk_{deb_ver}_$(dpkg --print-architecture).deb",
+              "# C++ CMake or conda/venv users:",
+              "source /opt/vbi/setup.bash",
+              "```",
+              "",
+              "### CI Verification Scope",
+              "- Built and tested natively inside `ros:humble-ros-base-jammy` containers for both `amd64` and `arm64`.",
+              "- Verified: `ctest`, Python unit suites, clean `.deb` installation, zero-`source` CLI/Python, `vbi::trace` zero-`iceoryx2`, ZSTD `vbi-bag`, bundled `vbi-trace`, live ROS 2 `vbi-bridge`, portable `.tar.gz`, and clean `dpkg -r`.",
+              "- Hardware bench validation (Jetson TensorRT load, live CAN motors, physical cameras) remains out of CI scope.",
+              "",
+          ])
+          pathlib.Path("../RELEASE_NOTES.md").write_text(text, encoding="utf-8")
+          PYEOF
+
+      - name: Create draft release and publish atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.validate.outputs.tag }}"
+          ver="${{ needs.validate.outputs.version }}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" dist/* --clobber
+            gh release edit "${tag}" --title "VBI SDK v${ver}" --notes-file RELEASE_NOTES.md --draft=false
+          else
+            gh release create "${tag}" dist/* \
+              --draft \
+              --title "VBI SDK v${ver}" \
+              --notes-file RELEASE_NOTES.md
+            gh release edit "${tag}" --draft=false
+          fi
