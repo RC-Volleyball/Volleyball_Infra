@@ -5,6 +5,7 @@ set_target_properties(vbi_meta_core PROPERTIES EXPORT_NAME meta_core)
 target_compile_features(vbi_meta_core INTERFACE cxx_std_17)
 target_include_directories(vbi_meta_core INTERFACE
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/generated/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_link_libraries(vbi_meta_core INTERFACE Threads::Threads)
 

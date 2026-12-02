@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SELF_DIR="$(dirname "${SELF_PATH}")"
+if [ -x "${SELF_DIR}/../../@CMAKE_INSTALL_BINDIR@/vbi-bridge" ]; then
+    SDK_PREFIX="$(cd "${SELF_DIR}/../.." && pwd)"
+else
+    SDK_PREFIX="@CMAKE_INSTALL_PREFIX@"
+fi
+
+if [ -z "${AMENT_PREFIX_PATH:-}" ]; then
+    set +u
+    for _ros_setup in /opt/ros/humble/setup.bash /opt/ros/jazzy/setup.bash /opt/ros/iron/setup.bash; do
+        if [ -f "${_ros_setup}" ]; then
+            # shellcheck disable=SC1090
+            source "${_ros_setup}"
+            break
+        fi
+    done
+    set -u
+fi
+
+export LD_LIBRARY_PATH="${SDK_PREFIX}/@CMAKE_INSTALL_LIBDIR@${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+exec "${SDK_PREFIX}/@CMAKE_INSTALL_BINDIR@/vbi-bridge" "$@"

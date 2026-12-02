@@ -30,6 +30,22 @@
         "VBI_ENABLE_TRACING": "ON",
         "VBI_PERFETTO_SDK": "${sourceDir}/build/m1-tools/sdk"
       }
+    },
+    {
+      "name": "vbi-v2-ros2-deb",
+      "inherits": "vbi-v2-release",
+      "displayName": "VBI v2 Full SDK + ROS 2 + Debian Packaging",
+      "binaryDir": "${sourceDir}/build/deb",
+      "cacheVariables": {
+        "CMAKE_INSTALL_PREFIX": "/opt/vbi",
+        "VBI_ENABLE_ROS2": "ON",
+        "VBI_ENABLE_TRACING": "ON",
+        "VBI_MCAP_ENABLE_ZSTD": "ON",
+        "VBI_BUNDLE_ICEORYX2": "ON",
+        "VBI_PACKAGE_PERFETTO_TOOLS": "ON",
+        "VBI_PERFETTO_SDK": "${sourceDir}/build/m1-tools/sdk",
+        "VBI_PERFETTO_TOOLS_DIR": "${sourceDir}/build/m1-tools/bin"
+      }
     }
   ],
   "buildPresets": [
@@ -40,6 +56,10 @@
     {
       "name": "vbi-v2-trace",
       "configurePreset": "vbi-v2-trace"
+    },
+    {
+      "name": "vbi-v2-ros2-deb",
+      "configurePreset": "vbi-v2-ros2-deb"
     }
   ],
   "testPresets": [
@@ -57,6 +77,17 @@
     {
       "name": "vbi-v2-trace",
       "configurePreset": "vbi-v2-trace",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 60
+      }
+    },
+    {
+      "name": "vbi-v2-ros2-deb",
+      "configurePreset": "vbi-v2-ros2-deb",
       "output": {
         "outputOnFailure": true
       },

@@ -1,0 +1,30 @@
+#!/bin/sh
+set -e
+
+SDK_PREFIX="@CMAKE_INSTALL_PREFIX@"
+SDK_BIN="${SDK_PREFIX}/@CMAKE_INSTALL_BINDIR@"
+SDK_LIBEXEC="${SDK_PREFIX}/@CMAKE_INSTALL_LIBEXECDIR@/vbi"
+SDK_PY="${SDK_PREFIX}/@CMAKE_INSTALL_LIBDIR@/python3/dist-packages"
+SYS_PY_DIST="/usr/lib/python3/dist-packages"
+
+case "${1:-}" in
+  configure)
+    for tool in vbi-bag vbi-trace vbi-diag vbi-sys vbi-bridge-sim; do
+      if [ -x "${SDK_BIN}/${tool}" ]; then
+        ln -sfn "${SDK_BIN}/${tool}" "/usr/bin/${tool}"
+      fi
+    done
+
+    if [ -x "${SDK_LIBEXEC}/vbi-bridge-wrapper" ]; then
+      ln -sfn "${SDK_LIBEXEC}/vbi-bridge-wrapper" "/usr/bin/vbi-bridge"
+    elif [ -x "${SDK_BIN}/vbi-bridge" ]; then
+      ln -sfn "${SDK_BIN}/vbi-bridge" "/usr/bin/vbi-bridge"
+    fi
+
+    if [ -d "${SYS_PY_DIST}" ] && [ -d "${SDK_PY}/vbi" ]; then
+      printf '%s\n' "${SDK_PY}" > "${SYS_PY_DIST}/vbi-sdk.pth"
+    fi
+    ;;
+esac
+
+exit 0

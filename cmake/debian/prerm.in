@@ -1,0 +1,31 @@
+#!/bin/sh
+set -e
+
+SDK_PREFIX="@CMAKE_INSTALL_PREFIX@"
+FULL_SDK_PY="${SDK_PREFIX}/@CMAKE_INSTALL_LIBDIR@/python3/dist-packages"
+PTH_FILE="/usr/lib/python3/dist-packages/vbi-sdk.pth"
+
+case "${1:-}" in
+  remove|deconfigure)
+    for tool in vbi-bag vbi-trace vbi-diag vbi-sys vbi-bridge-sim vbi-bridge; do
+      link="/usr/bin/${tool}"
+      if [ -L "${link}" ]; then
+        target="$(readlink "${link}" 2>/dev/null || true)"
+        case "${target}" in
+          "${SDK_PREFIX}"/*)
+            rm -f "${link}"
+            ;;
+        esac
+      fi
+    done
+
+    if [ -f "${PTH_FILE}" ]; then
+      current="$(cat "${PTH_FILE}" 2>/dev/null || true)"
+      if [ "${current}" = "${FULL_SDK_PY}" ]; then
+        rm -f "${PTH_FILE}"
+      fi
+    fi
+    ;;
+esac
+
+exit 0

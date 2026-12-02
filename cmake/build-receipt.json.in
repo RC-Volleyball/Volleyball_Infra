@@ -1,0 +1,18 @@
+{
+  "schema": "vbi.sdk.receipt.v1",
+  "version": "@PROJECT_VERSION@",
+  "deb_version": "@_vbi_deb_version@",
+  "git_sha": "@VBI_GIT_SHA@",
+  "build_time_utc": "@VBI_BUILD_TIME_UTC@",
+  "arch": "@_vbi_deb_arch@",
+  "distro": "@VBI_DEB_DISTRO@",
+  "compiler": "@CMAKE_CXX_COMPILER_ID@ @CMAKE_CXX_COMPILER_VERSION@",
+  "deps_lock_sha256": "@_vbi_deps_lock_sha256@",
+  "options": {
+    "ros2": "@VBI_ENABLE_ROS2@",
+    "tracing": "@VBI_ENABLE_TRACING@",
+    "zstd": "@VBI_MCAP_ENABLE_ZSTD@",
+    "bundle_iceoryx2": "@VBI_BUNDLE_ICEORYX2@",
+    "package_perfetto_tools": "@VBI_PACKAGE_PERFETTO_TOOLS@"
+  }
+}
