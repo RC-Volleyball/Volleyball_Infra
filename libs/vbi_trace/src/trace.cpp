@@ -334,8 +334,8 @@ void shutdown_locked() noexcept {
                 g_observer_state = nullptr;
             }
         }
+        perfetto::TrackEvent::Flush();
         if (state->in_process_session) {
-            perfetto::TrackEvent::Flush();
             state->in_process_session->FlushBlocking(1000U);
             state->in_process_session->StopBlocking();
             state->in_process_session.reset();
