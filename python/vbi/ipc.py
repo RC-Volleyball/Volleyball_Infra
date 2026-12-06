@@ -123,6 +123,20 @@ class _LibBinding:
         ]
         lib.vbi_ipc_pub_send.restype = ctypes.c_int
 
+        send_with_ts = getattr(lib, "vbi_ipc_pub_send_with_ts", None)
+        if send_with_ts is not None:
+            send_with_ts.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint64),
+            ]
+            send_with_ts.restype = ctypes.c_int
+        self.pub_send_with_ts = send_with_ts
+
         lib.vbi_ipc_sub_open.argtypes = [
             ctypes.c_void_p,
             ctypes.c_char_p,
@@ -205,6 +219,7 @@ class RawPublisher:
         payload: bytes | bytearray | memoryview,
         *,
         sensor_ts_ns: int = 0,
+        pub_ts_ns: int = 0,
         trace_id: int = 0,
     ) -> int:
         if self._handle is None:
@@ -212,14 +227,27 @@ class RawPublisher:
         raw = bytes(payload) if not isinstance(payload, bytes) else payload
         seq_out = ctypes.c_uint64(0)
         ptr = ctypes.c_char_p(raw) if raw else None
-        ok = self._binding.lib.vbi_ipc_pub_send(
-            self._handle,
-            ptr,
-            len(raw),
-            sensor_ts_ns,
-            trace_id,
-            ctypes.byref(seq_out),
-        )
+        if self._binding.pub_send_with_ts is not None:
+            ok = self._binding.pub_send_with_ts(
+                self._handle,
+                ptr,
+                len(raw),
+                sensor_ts_ns,
+                pub_ts_ns,
+                trace_id,
+                ctypes.byref(seq_out),
+            )
+        else:
+            if pub_ts_ns != 0:
+                raise RuntimeError("libvbi_control_c.so lacks vbi_ipc_pub_send_with_ts")
+            ok = self._binding.lib.vbi_ipc_pub_send(
+                self._handle,
+                ptr,
+                len(raw),
+                sensor_ts_ns,
+                trace_id,
+                ctypes.byref(seq_out),
+            )
         if ok != 1:
             raise RuntimeError(f"Failed to send sample on '{self._topic}'")
         return int(seq_out.value)
@@ -330,8 +358,20 @@ class PodPublisher(Generic[_TPod]):
     def topic(self) -> str:
         return self._raw.topic
 
-    def publish(self, value: _TPod, *, sensor_ts_ns: int = 0, trace_id: int = 0) -> int:
-        return self._raw.send(value.pack(), sensor_ts_ns=sensor_ts_ns, trace_id=trace_id)
+    def publish(
+        self,
+        value: _TPod,
+        *,
+        sensor_ts_ns: int = 0,
+        pub_ts_ns: int = 0,
+        trace_id: int = 0,
+    ) -> int:
+        return self._raw.send(
+            value.pack(),
+            sensor_ts_ns=sensor_ts_ns,
+            pub_ts_ns=pub_ts_ns,
+            trace_id=trace_id,
+        )
 
     def close(self) -> None:
         self._raw.close()

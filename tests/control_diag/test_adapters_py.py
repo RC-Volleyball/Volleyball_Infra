@@ -317,6 +317,67 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(out_zero.safety.reason, SafetyReason.WATCHDOG_TIMEOUT)
         self.assertEqual(out_zero.cmd_vel_xyz, (0.0, 0.0, 0.0))
 
+    def test_sim_adapter_sil_stamps_virtual_sim_ns_on_shm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vbi_sim_vclock_") as tmpdir:
+            with (
+                ControlBus(root_path=tmpdir, node_name="sim_plant") as plant_bus,
+                ControlBus(root_path=tmpdir, node_name="observer") as obs_bus,
+            ):
+                ball_sub = obs_bus.open_ball_obs_sub()
+                state_sub = obs_bus.open_chassis_state_sub()
+                adapter = SimControlAdapter(
+                    _make_kinematic_plant(),
+                    mode="sil",
+                    limits=SafetyLimits(),
+                    bus=plant_bus,
+                )
+                sim_ns = 1_020_000_000
+                cmd = ControlCommand(stamp_ns=sim_ns, seq=1, mode=ControlMode.CLASSIC, vx=0.5)
+                res = adapter.step(cmd, now_ns=sim_ns)
+                self.assertEqual(res.safety.reason, SafetyReason.OK)
+
+                balls = ball_sub.drain()
+                states = state_sub.drain()
+                self.assertEqual(len(balls), 1)
+                self.assertEqual(len(states), 1)
+                self.assertEqual(balls[0][0].sensor_ts_ns, sim_ns)
+                self.assertEqual(balls[0][0].pub_ts_ns, sim_ns)
+                self.assertEqual(states[0][0].sensor_ts_ns, sim_ns)
+                self.assertEqual(states[0][0].pub_ts_ns, sim_ns)
+
+    def test_sim_adapter_rejects_wall_clock_cmd_under_virtual_sim_clock(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vbi_sim_mix_") as tmpdir:
+            with ControlBus(root_path=tmpdir, node_name="sim_plant") as plant_bus:
+                adapter = SimControlAdapter(
+                    _make_kinematic_plant(),
+                    mode="sil",
+                    limits=SafetyLimits(),
+                    bus=plant_bus,
+                )
+                sim_ns = 1_020_000_000
+                wall_cmd = ControlCommand(
+                    stamp_ns=now_boottime_ns(), seq=1, mode=ControlMode.CLASSIC, vx=1.0
+                )
+                res = adapter.step(wall_cmd, now_ns=sim_ns)
+                self.assertEqual(res.safety.reason, SafetyReason.WATCHDOG_TIMEOUT)
+                self.assertEqual(res.safety.command.mode, ControlMode.ESTOP)
+                self.assertEqual(res.safety.command.vx, 0.0)
+
+    def test_sim_adapter_fixed_step_virtual_clock(self) -> None:
+        adapter = SimControlAdapter(
+            _make_kinematic_plant(),
+            mode="lockstep",
+            limits=SafetyLimits(),
+            start_ns=1_000_000_000,
+            step_dt_ns=20_000_000,
+        )
+        r0 = adapter.step()
+        r1 = adapter.step()
+        self.assertEqual(r0.safety.reason, SafetyReason.OK)
+        self.assertEqual(r0.chassis_state.stamp_ns, 1_000_000_000)
+        self.assertEqual(r1.safety.reason, SafetyReason.OK)
+        self.assertEqual(r1.chassis_state.stamp_ns, 1_020_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()

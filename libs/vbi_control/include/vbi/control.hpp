@@ -164,6 +164,7 @@ struct SafetyLimits {
     double max_arm_pitch_rate_rad_s{6.0};
     double max_arm_yaw_rate_rad_s{6.0};
     uint64_t strike_min_interval_ns{250000000ULL};
+    uint64_t max_future_skew_ns{10000000ULL};
 };
 
 enum class SafetyReason : uint8_t {
@@ -211,8 +212,14 @@ struct SafetyOutcome {
 /// Pure, deterministic velocity/residual/watchdog/accel/arm safety gate.
 class SafetyGate {
   public:
+    static constexpr uint64_t kDefaultMaxFutureSkewNs = 10000000ULL;
+
     SafetyGate() noexcept = default;
     explicit SafetyGate(const SafetyLimits& limits) noexcept;
+
+    [[nodiscard]] static bool is_fresh(
+        uint64_t stamp_ns, uint64_t now_ns, uint64_t timeout_ns,
+        uint64_t max_future_skew_ns = kDefaultMaxFutureSkewNs) noexcept;
 
     [[nodiscard]] const SafetyLimits& limits() const noexcept { return limits_; }
     void set_limits(const SafetyLimits& limits) noexcept { limits_ = limits; }

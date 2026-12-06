@@ -292,6 +292,9 @@ class SystemStats:
         )
 
 
+DEFAULT_MAX_FUTURE_SKEW_NS: int = 10_000_000
+
+
 @dataclass(slots=True)
 class SafetyLimits:
     """SafetyGate limits matching C++ vbi::control::SafetyLimits."""
@@ -317,6 +320,7 @@ class SafetyLimits:
     max_arm_pitch_rate_rad_s: float = 6.0
     max_arm_yaw_rate_rad_s: float = 6.0
     strike_min_interval_ns: int = 250_000_000
+    max_future_skew_ns: int = DEFAULT_MAX_FUTURE_SKEW_NS
 
 
 @dataclass(slots=True)
@@ -350,6 +354,7 @@ def _is_finite_limits(limits: SafetyLimits) -> bool:
         and math.isfinite(limits.max_residual_ratio)
         and 0.0 <= limits.max_residual_ratio <= 1.0
         and limits.command_timeout_ns > 0
+        and limits.max_future_skew_ns >= 0
         and math.isfinite(limits.min_arm_pitch_rad)
         and math.isfinite(limits.max_arm_pitch_rad)
         and limits.min_arm_pitch_rad <= limits.max_arm_pitch_rad
@@ -397,16 +402,31 @@ def _is_valid_command(cmd: ControlCommand) -> bool:
     )
 
 
-def _is_fresh(stamp_ns: int, now_ns: int, timeout_ns: int) -> bool:
-    if stamp_ns == 0 and now_ns > 0:
-        return now_ns <= timeout_ns
-    if now_ns >= stamp_ns:
-        return (now_ns - stamp_ns) <= timeout_ns
-    return (stamp_ns - now_ns) <= timeout_ns
+def _is_fresh(
+    stamp_ns: int,
+    now_ns: int,
+    timeout_ns: int,
+    max_future_skew_ns: int = DEFAULT_MAX_FUTURE_SKEW_NS,
+) -> bool:
+    return SafetyGate.is_fresh(stamp_ns, now_ns, timeout_ns, max_future_skew_ns)
 
 
 class SafetyGate:
     """Deterministic Python parity SafetyGate for RL gym/sim-to-real verification."""
+
+    @staticmethod
+    def is_fresh(
+        stamp_ns: int,
+        now_ns: int,
+        timeout_ns: int,
+        max_future_skew_ns: int = DEFAULT_MAX_FUTURE_SKEW_NS,
+    ) -> bool:
+        if stamp_ns == 0 and now_ns > 0:
+            return False
+        if now_ns >= stamp_ns:
+            return (now_ns - stamp_ns) <= timeout_ns
+        allowed_future = min(timeout_ns, max(0, max_future_skew_ns))
+        return (stamp_ns - now_ns) <= allowed_future
 
     def __init__(self, limits: SafetyLimits | None = None) -> None:
         self._limits: SafetyLimits = limits if limits is not None else SafetyLimits()
@@ -541,9 +561,18 @@ class SafetyGate:
                 faulted=False,
                 timed_out=False,
             )
+        if self._has_prev and now_ns < self._prev_ns:
+            return self._hard_stop(
+                cmd.seq,
+                now_ns,
+                SafetyReason.INVALID_INPUT,
+                estopped=False,
+                faulted=False,
+                timed_out=False,
+            )
 
-        if self._limits.state_timeout_ns > 0 and not _is_fresh(
-            state.stamp_ns, now_ns, self._limits.state_timeout_ns
+        if self._limits.state_timeout_ns > 0 and not SafetyGate.is_fresh(
+            state.stamp_ns, now_ns, self._limits.state_timeout_ns, self._limits.max_future_skew_ns
         ):
             return self._hard_stop(
                 cmd.seq,
@@ -562,7 +591,9 @@ class SafetyGate:
             if cmd.mode == ControlMode.RL_RESIDUAL and self._limits.residual_timeout_ns > 0
             else self._limits.command_timeout_ns
         )
-        if not _is_fresh(cmd.stamp_ns, now_ns, cmd_timeout):
+        if not SafetyGate.is_fresh(
+            cmd.stamp_ns, now_ns, cmd_timeout, self._limits.max_future_skew_ns
+        ):
             if classic_fallback is not None:
                 if not _is_valid_command(classic_fallback):
                     return self._hard_stop(
@@ -573,11 +604,11 @@ class SafetyGate:
                         faulted=False,
                         timed_out=True,
                     )
-                if (
-                    classic_fallback.mode != ControlMode.ESTOP
-                    and _is_fresh(
-                        classic_fallback.stamp_ns, now_ns, self._limits.command_timeout_ns
-                    )
+                if classic_fallback.mode != ControlMode.ESTOP and SafetyGate.is_fresh(
+                    classic_fallback.stamp_ns,
+                    now_ns,
+                    self._limits.command_timeout_ns,
+                    self._limits.max_future_skew_ns,
                 ):
                     active_cmd = ControlCommand(
                         stamp_ns=classic_fallback.stamp_ns,

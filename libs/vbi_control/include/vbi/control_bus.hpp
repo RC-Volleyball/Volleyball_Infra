@@ -57,7 +57,8 @@ template <typename T> class PodPublisher {
     /// Loan uninitialized SHM sample, populate in-place via writer(T&), and send with zero extra
     /// copies.
     template <typename Fn>
-    bool publish_in_place(Fn&& writer, uint64_t sensor_ts_ns = 0U, uint64_t trace_id = 0U) {
+    bool publish_in_place(Fn&& writer, uint64_t sensor_ts_ns = 0U, uint64_t trace_id = 0U,
+                          uint64_t pub_ts_ns = 0U) {
         auto loaned = vbi::loan_pod_uninit<T>(pub_);
         if (!loaned.has_value()) {
             return false;
@@ -69,7 +70,7 @@ template <typename T> class PodPublisher {
         new (ptr) T{};
         writer(*ptr);
 
-        const uint64_t pub_ts = vbi::now_boottime_ns();
+        const uint64_t pub_ts = (pub_ts_ns != 0U) ? pub_ts_ns : vbi::now_boottime_ns();
         auto& hdr = loaned->user_header_mut();
         hdr.seq = ++seq_;
         hdr.sensor_ts_ns = (sensor_ts_ns != 0U) ? sensor_ts_ns : pub_ts;
@@ -86,8 +87,9 @@ template <typename T> class PodPublisher {
         return true;
     }
 
-    bool publish(const T& value, uint64_t sensor_ts_ns = 0U, uint64_t trace_id = 0U) {
-        return publish_in_place([&](T& dst) { dst = value; }, sensor_ts_ns, trace_id);
+    bool publish(const T& value, uint64_t sensor_ts_ns = 0U, uint64_t trace_id = 0U,
+                 uint64_t pub_ts_ns = 0U) {
+        return publish_in_place([&](T& dst) { dst = value; }, sensor_ts_ns, trace_id, pub_ts_ns);
     }
 
     [[nodiscard]] uint64_t sequence() const noexcept { return seq_; }

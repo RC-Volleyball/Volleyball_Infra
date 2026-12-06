@@ -115,8 +115,9 @@ vbi_ipc_pub_t* vbi_ipc_pub_open(vbi_ipc_node_t* node, const char* topic, const c
 
 void vbi_ipc_pub_destroy(vbi_ipc_pub_t* pub) { delete pub; }
 
-int vbi_ipc_pub_send(vbi_ipc_pub_t* pub, const void* payload, size_t payload_len,
-                     uint64_t sensor_ts_ns, uint64_t trace_id, uint64_t* out_seq) {
+int vbi_ipc_pub_send_with_ts(vbi_ipc_pub_t* pub, const void* payload, size_t payload_len,
+                             uint64_t sensor_ts_ns, uint64_t pub_ts_ns, uint64_t trace_id,
+                             uint64_t* out_seq) {
     if (pub == nullptr || (payload_len > 0U && payload == nullptr)) {
         return 0;
     }
@@ -132,7 +133,7 @@ int vbi_ipc_pub_send(vbi_ipc_pub_t* pub, const void* payload, size_t payload_len
             }
             std::memcpy(mut.data(), payload, payload_len);
         }
-        const uint64_t pub_ts = vbi::now_boottime_ns();
+        const uint64_t pub_ts = (pub_ts_ns != 0U) ? pub_ts_ns : vbi::now_boottime_ns();
         auto& hdr = sample_res->user_header_mut();
         hdr = vbi::MsgHeader{};
         hdr.seq = ++pub->seq;
@@ -153,6 +154,11 @@ int vbi_ipc_pub_send(vbi_ipc_pub_t* pub, const void* payload, size_t payload_len
     } catch (...) {
         return 0;
     }
+}
+
+int vbi_ipc_pub_send(vbi_ipc_pub_t* pub, const void* payload, size_t payload_len,
+                     uint64_t sensor_ts_ns, uint64_t trace_id, uint64_t* out_seq) {
+    return vbi_ipc_pub_send_with_ts(pub, payload, payload_len, sensor_ts_ns, 0U, trace_id, out_seq);
 }
 
 vbi_ipc_sub_t* vbi_ipc_sub_open(vbi_ipc_node_t* node, const char* topic, const char* encoding,

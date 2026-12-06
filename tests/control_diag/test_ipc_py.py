@@ -22,8 +22,8 @@ from vbi.control import (  # noqa: E402
     ControlCommand,
     ControlMode,
 )
-from vbi.ipc import ControlBus  # noqa: E402
-from vbi.meta import now_boottime_ns, valid_header  # noqa: E402
+from vbi.ipc import ControlBus, IpcNode, RawPublisher, RawSubscriber  # noqa: E402
+from vbi.meta import ServiceDescriptor, now_boottime_ns, valid_header  # noqa: E402
 
 
 def _find_binary(rel_candidates: list[str]) -> Path | None:
@@ -115,7 +115,7 @@ class PythonIpcTests(unittest.TestCase):
                     "--root-path",
                     str(iox_root),
                     "--steps",
-                    "80",
+                    "150",
                     "--rate-hz",
                     "100",
                 ],
@@ -191,6 +191,45 @@ class PythonIpcTests(unittest.TestCase):
                     if p is not None and p.poll() is None:
                         p.kill()
                         p.wait(timeout=2.0)
+
+    def test_explicit_pub_ts_ns_preserved_in_header(self) -> None:
+        sim_ns = 1_020_000_000
+        with tempfile.TemporaryDirectory(prefix="vbi_py_ts_") as tmpdir:
+            with (
+                ControlBus(root_path=tmpdir, node_name="py_ts_pub") as pub_bus,
+                ControlBus(root_path=tmpdir, node_name="py_ts_sub") as sub_bus,
+                IpcNode(root_path=tmpdir, node_name="py_raw_node") as raw_node,
+            ):
+                bpub = pub_bus.open_ball_obs_pub()
+                bsub = sub_bus.open_ball_obs_sub()
+                bpub.publish(
+                    BallObservation3D(stamp_ns=sim_ns, frame_idx=1, valid=True),
+                    sensor_ts_ns=sim_ns,
+                    pub_ts_ns=sim_ns,
+                    trace_id=101,
+                )
+                got = bsub.receive()
+                self.assertIsNotNone(got)
+                assert got is not None
+                self.assertEqual(got[0].sensor_ts_ns, sim_ns)
+                self.assertEqual(got[0].pub_ts_ns, sim_ns)
+                self.assertEqual(got[0].trace_id, 101)
+
+                rpub = RawPublisher(
+                    raw_node, "/test/raw_ts", descriptor=ServiceDescriptor(encoding="raw")
+                )
+                rsub = RawSubscriber(
+                    raw_node, "/test/raw_ts", descriptor=ServiceDescriptor(encoding="raw")
+                )
+                rpub.send(b"abc", sensor_ts_ns=sim_ns, pub_ts_ns=sim_ns, trace_id=202)
+                rgot = rsub.receive()
+                self.assertIsNotNone(rgot)
+                assert rgot is not None
+                self.assertEqual(rgot[0].sensor_ts_ns, sim_ns)
+                self.assertEqual(rgot[0].pub_ts_ns, sim_ns)
+                self.assertEqual(rgot[0].trace_id, 202)
+                rpub.close()
+                rsub.close()
 
 
 if __name__ == "__main__":

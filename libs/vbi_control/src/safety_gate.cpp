@@ -49,17 +49,6 @@ bool is_valid_command(const ControlCommand& cmd) noexcept {
            std::isfinite(cmd.arm_yaw_rad);
 }
 
-bool is_fresh(uint64_t stamp_ns, uint64_t now_ns, uint64_t timeout_ns) noexcept {
-    if (stamp_ns == 0U && now_ns > 0U) {
-        return now_ns <= timeout_ns;
-    }
-    if (now_ns >= stamp_ns) {
-        return (now_ns - stamp_ns) <= timeout_ns;
-    }
-    // Reject commands stamped far in the future as noncausal/stale.
-    return (stamp_ns - now_ns) <= timeout_ns;
-}
-
 void clamp_xy_velocity(double& vx, double& vy, double max_vx, double max_vy,
                        bool& clamped) noexcept {
     if (max_vx <= 0.0) {
@@ -99,6 +88,18 @@ void clamp_xy_velocity(double& vx, double& vy, double max_vx, double max_vy,
 } // namespace
 
 SafetyGate::SafetyGate(const SafetyLimits& limits) noexcept : limits_(limits) {}
+
+bool SafetyGate::is_fresh(uint64_t stamp_ns, uint64_t now_ns, uint64_t timeout_ns,
+                          uint64_t max_future_skew_ns) noexcept {
+    if (stamp_ns == 0U && now_ns > 0U) {
+        return false;
+    }
+    if (now_ns >= stamp_ns) {
+        return (now_ns - stamp_ns) <= timeout_ns;
+    }
+    const uint64_t allowed_future = std::min(timeout_ns, max_future_skew_ns);
+    return (stamp_ns - now_ns) <= allowed_future;
+}
 
 void SafetyGate::reset() noexcept {
     has_prev_ = false;
@@ -155,8 +156,11 @@ SafetyOutcome SafetyGate::step(const ControlCommand& cmd, const ChassisState& st
     if (estop_cond) {
         return hard_stop(SafetyReason::kEstopActive, true, false, false);
     }
+    if (has_prev_ && now_ns < prev_ns_) {
+        return hard_stop(SafetyReason::kInvalidInput, false, false, false);
+    }
     if (limits_.state_timeout_ns > 0U &&
-        !is_fresh(state.stamp_ns, now_ns, limits_.state_timeout_ns)) {
+        !is_fresh(state.stamp_ns, now_ns, limits_.state_timeout_ns, limits_.max_future_skew_ns)) {
         return hard_stop(SafetyReason::kStateTimeout, false, false, true);
     }
 
@@ -169,13 +173,14 @@ SafetyOutcome SafetyGate::step(const ControlCommand& cmd, const ChassisState& st
             ? limits_.residual_timeout_ns
             : limits_.command_timeout_ns;
 
-    if (!is_fresh(cmd.stamp_ns, now_ns, cmd_timeout)) {
+    if (!is_fresh(cmd.stamp_ns, now_ns, cmd_timeout, limits_.max_future_skew_ns)) {
         if (classic_fallback != nullptr) {
             if (!is_valid_command(*classic_fallback)) {
                 return hard_stop(SafetyReason::kInvalidInput, false, false, true);
             }
             if (classic_fallback->mode != ControlMode::kEstop &&
-                is_fresh(classic_fallback->stamp_ns, now_ns, limits_.command_timeout_ns)) {
+                is_fresh(classic_fallback->stamp_ns, now_ns, limits_.command_timeout_ns,
+                         limits_.max_future_skew_ns)) {
                 active_cmd = *classic_fallback;
                 active_cmd.mode = ControlMode::kClassic;
                 active_cmd.residual_vx = 0.0;

@@ -407,6 +407,113 @@ class SafetyGateParityTests(unittest.TestCase):
                 1.0 + 1e-12,
             )
 
+    def test_is_fresh_edge_cases_and_clock_domain_mixing(self) -> None:
+        self.assertFalse(SafetyGate.is_fresh(0, 1_000_000, 200_000_000))
+        self.assertTrue(SafetyGate.is_fresh(0, 0, 200_000_000))
+
+        now = 1_000_000_000
+        self.assertTrue(SafetyGate.is_fresh(now + 5_000_000, now, 200_000_000, 10_000_000))
+        self.assertFalse(SafetyGate.is_fresh(now + 50_000_000, now, 200_000_000, 10_000_000))
+
+        gate = SafetyGate(
+            SafetyLimits(
+                command_timeout_ns=200_000_000,
+                state_timeout_ns=200_000_000,
+                max_future_skew_ns=10_000_000,
+            )
+        )
+        sim_ns = 1_020_000_000
+        state = ChassisState(stamp_ns=sim_ns)
+        wall_cmd = ControlCommand(
+            stamp_ns=1_000_000_000_000, seq=1, mode=ControlMode.CLASSIC, vx=1.0
+        )
+        mixed = gate.step(wall_cmd, state, sim_ns)
+        self.assertEqual(mixed.reason, SafetyReason.WATCHDOG_TIMEOUT)
+        self.assertEqual(mixed.command.mode, ControlMode.ESTOP)
+
+        sim_ns2 = sim_ns + 250_000_000
+        ok_cmd = ControlCommand(stamp_ns=sim_ns2, seq=2, mode=ControlMode.CLASSIC, vx=0.8)
+        ok_out = gate.step(ok_cmd, ChassisState(stamp_ns=sim_ns2), sim_ns2)
+        self.assertEqual(ok_out.reason, SafetyReason.OK)
+        self.assertAlmostEqual(ok_out.command.vx, 0.8)
+
+        back_ns = sim_ns2 - 5_000_000
+        back_out = gate.step(
+            ControlCommand(stamp_ns=back_ns, seq=3, mode=ControlMode.CLASSIC, vx=0.8),
+            ChassisState(stamp_ns=back_ns),
+            back_ns,
+        )
+        self.assertEqual(back_out.reason, SafetyReason.INVALID_INPUT)
+        self.assertEqual(back_out.command.mode, ControlMode.ESTOP)
+        self.assertEqual(back_out.command.vx, 0.0)
+
+    def test_sil_virtual_clock_residual_flow(self) -> None:
+        gate = SafetyGate(
+            SafetyLimits(
+                max_vx=2.0,
+                max_vy=2.0,
+                max_wz=3.0,
+                max_accel_xy=100.0,
+                max_accel_wz=100.0,
+                max_residual_ratio=0.10,
+                residual_is_normalized=True,
+                reject_out_of_range_residual=True,
+                command_timeout_ns=200_000_000,
+                residual_timeout_ns=40_000_000,
+                state_timeout_ns=200_000_000,
+            )
+        )
+        t0 = 1_000_000_000
+        out0 = gate.step(
+            ControlCommand(
+                stamp_ns=t0,
+                seq=1,
+                mode=ControlMode.RL_RESIDUAL,
+                vx=0.5,
+                residual_vx=0.5,
+            ),
+            ChassisState(stamp_ns=t0),
+            t0,
+        )
+        self.assertEqual(out0.reason, SafetyReason.OK)
+        self.assertAlmostEqual(out0.command.residual_vx, 0.10)
+        self.assertAlmostEqual(out0.command.vx, 0.60)
+
+        t1 = t0 + 20_000_000
+        out1 = gate.step(
+            ControlCommand(
+                stamp_ns=t1,
+                seq=2,
+                mode=ControlMode.RL_RESIDUAL,
+                vx=0.5,
+                residual_vx=1.25,
+            ),
+            ChassisState(stamp_ns=t1),
+            t1,
+        )
+        self.assertEqual(out1.reason, SafetyReason.FALLBACK_TO_CLASSIC)
+        self.assertEqual(out1.command.mode, ControlMode.CLASSIC)
+        self.assertEqual(out1.command.residual_vx, 0.0)
+
+        t2 = t1 + 60_000_000
+        out2 = gate.step(
+            ControlCommand(
+                stamp_ns=t1,
+                seq=3,
+                mode=ControlMode.RL_RESIDUAL,
+                vx=0.5,
+                residual_vx=0.5,
+            ),
+            ChassisState(stamp_ns=t2),
+            t2,
+            classic_fallback=ControlCommand(
+                stamp_ns=t2, seq=3, mode=ControlMode.CLASSIC, vx=0.4
+            ),
+        )
+        self.assertEqual(out2.reason, SafetyReason.FALLBACK_TO_CLASSIC)
+        self.assertTrue(out2.timed_out)
+        self.assertAlmostEqual(out2.command.vx, 0.4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -591,6 +591,159 @@ TEST(SafetyGateTest, AxisWiseSlewPostEllipseResidualTimeoutAndRejectOutOfRange) 
     EXPECT_EQ(o3.command.mode, ControlMode::kClassic);
 }
 
+TEST(SafetyGateTest, IsFreshEdgeCasesAndClockDomainMixing) {
+    // 1) stamp_ns == 0 with now_ns > 0 must be rejected even when now_ns < timeout_ns
+    EXPECT_FALSE(SafetyGate::is_fresh(0ULL, 1000000ULL, 200000000ULL));
+    EXPECT_TRUE(SafetyGate::is_fresh(0ULL, 0ULL, 200000000ULL));
+
+    // 2) Future skew bounded by min(timeout_ns, max_future_skew_ns)
+    const uint64_t now = 1000000000ULL;
+    EXPECT_TRUE(SafetyGate::is_fresh(now + 5000000ULL, now, 200000000ULL, 10000000ULL));
+    EXPECT_FALSE(SafetyGate::is_fresh(now + 50000000ULL, now, 200000000ULL, 10000000ULL));
+
+    // 3) Mixed sim_ns (1s) vs wall CLOCK_BOOTTIME fails closed; backward now_ns fails closed
+    SafetyLimits limits;
+    limits.command_timeout_ns = 200000000ULL;
+    limits.state_timeout_ns = 200000000ULL;
+    limits.max_future_skew_ns = 10000000ULL;
+    SafetyGate gate(limits);
+
+    const uint64_t sim_ns = 1020000000ULL;
+    ChassisState state{};
+    state.stamp_ns = sim_ns;
+
+    ControlCommand wall_cmd{};
+    wall_cmd.stamp_ns = vbi::now_boottime_ns();
+    wall_cmd.seq = 1U;
+    wall_cmd.mode = ControlMode::kClassic;
+    wall_cmd.vx = 1.0;
+    if (wall_cmd.stamp_ns > sim_ns + limits.max_future_skew_ns) {
+        const auto mixed_out = gate.step(wall_cmd, state, sim_ns);
+        EXPECT_EQ(mixed_out.reason, SafetyReason::kWatchdogTimeout);
+        EXPECT_EQ(mixed_out.command.mode, ControlMode::kEstop);
+        EXPECT_DOUBLE_EQ(mixed_out.command.vx, 0.0);
+    }
+
+    const uint64_t sim_ns2 = sim_ns + 250000000ULL;
+    state.stamp_ns = sim_ns2;
+    ControlCommand sim_cmd{};
+    sim_cmd.stamp_ns = sim_ns2;
+    sim_cmd.seq = 2U;
+    sim_cmd.mode = ControlMode::kClassic;
+    sim_cmd.vx = 0.8;
+    const auto ok_out = gate.step(sim_cmd, state, sim_ns2);
+    EXPECT_EQ(ok_out.reason, SafetyReason::kOk);
+    EXPECT_DOUBLE_EQ(ok_out.command.vx, 0.8);
+
+    // Non-monotonic now_ns < prev_ns_ fails closed to kInvalidInput + zero velocity
+    const uint64_t back_ns = sim_ns2 - 5000000ULL;
+    state.stamp_ns = back_ns;
+    sim_cmd.stamp_ns = back_ns;
+    const auto back_out = gate.step(sim_cmd, state, back_ns);
+    EXPECT_EQ(back_out.reason, SafetyReason::kInvalidInput);
+    EXPECT_EQ(back_out.command.mode, ControlMode::kEstop);
+    EXPECT_DOUBLE_EQ(back_out.command.vx, 0.0);
+}
+
+TEST(SafetyGateTest, SilVirtualClockResidualFlow) {
+    SafetyLimits limits;
+    limits.max_vx = 2.0;
+    limits.max_vy = 2.0;
+    limits.max_wz = 3.0;
+    limits.max_accel_xy = 100.0;
+    limits.max_accel_wz = 100.0;
+    limits.max_residual_ratio = 0.10;
+    limits.residual_is_normalized = true;
+    limits.reject_out_of_range_residual = true;
+    limits.command_timeout_ns = 200000000ULL;
+    limits.residual_timeout_ns = 40000000ULL;
+    limits.state_timeout_ns = 200000000ULL;
+    SafetyGate gate(limits);
+
+    const uint64_t t0 = 1000000000ULL;
+    ChassisState state{};
+    state.stamp_ns = t0;
+
+    ControlCommand rl_cmd{};
+    rl_cmd.stamp_ns = t0;
+    rl_cmd.seq = 1U;
+    rl_cmd.mode = ControlMode::kRlResidual;
+    rl_cmd.vx = 0.5;
+    rl_cmd.residual_vx = 0.5; // 0.5 * 0.10 * 2.0 = 0.10 m/s
+    const auto out0 = gate.step(rl_cmd, state, t0);
+    EXPECT_EQ(out0.reason, SafetyReason::kOk);
+    EXPECT_NEAR(out0.command.residual_vx, 0.10, 1e-9);
+    EXPECT_NEAR(out0.command.vx, 0.60, 1e-9);
+
+    // Out-of-range residual rejected to classic
+    const uint64_t t1 = t0 + 20000000ULL;
+    state.stamp_ns = t1;
+    rl_cmd.stamp_ns = t1;
+    rl_cmd.seq = 2U;
+    rl_cmd.residual_vx = 1.25;
+    const auto out1 = gate.step(rl_cmd, state, t1);
+    EXPECT_EQ(out1.reason, SafetyReason::kFallbackToClassic);
+    EXPECT_EQ(out1.command.mode, ControlMode::kClassic);
+    EXPECT_DOUBLE_EQ(out1.command.residual_vx, 0.0);
+
+    // Residual timeout (>40ms) degrades to classic_fallback
+    const uint64_t t2 = t1 + 60000000ULL;
+    state.stamp_ns = t2;
+    rl_cmd.residual_vx = 0.5;
+    rl_cmd.stamp_ns = t1; // 60ms old > 40ms residual_timeout_ns
+    ControlCommand fb{};
+    fb.stamp_ns = t2;
+    fb.seq = 3U;
+    fb.mode = ControlMode::kClassic;
+    fb.vx = 0.4;
+    const auto out2 = gate.step(rl_cmd, state, t2, &fb);
+    EXPECT_EQ(out2.reason, SafetyReason::kFallbackToClassic);
+    EXPECT_TRUE(out2.timed_out);
+    EXPECT_DOUBLE_EQ(out2.command.vx, 0.4);
+}
+
+TEST(ControlBusIpcTest, ExplicitPubTimestampPreservedInHeader) {
+    const std::string root_dir = make_temp_dir("vbi_ctrl_ts");
+    ASSERT_FALSE(root_dir.empty());
+    TempDirGuard guard{root_dir};
+
+    ControlBusOptions opts;
+    opts.root_path = root_dir;
+    opts.node_name = "ts_test_node";
+    opts.source_name = "ts_test_src";
+    ControlBus bus(opts);
+
+    auto ball_pub = bus.open_ball_obs_pub();
+    auto ball_sub = bus.open_ball_obs_sub();
+
+    const uint64_t sim_ns = 1020000000ULL;
+    BallObservation3D ball{};
+    ball.stamp_ns = sim_ns;
+    ball.frame_idx = 11U;
+    ball.valid = 1U;
+    ASSERT_TRUE(ball_pub.publish(ball, sim_ns, 555U, sim_ns));
+
+    auto rx1 = ball_sub.receive_one();
+    ASSERT_TRUE(rx1.has_value());
+    EXPECT_EQ(rx1->first.sensor_ts_ns, sim_ns);
+    EXPECT_EQ(rx1->first.pub_ts_ns, sim_ns);
+    EXPECT_EQ(rx1->first.trace_id, 555U);
+
+    // Default pub_ts_ns = 0U falls back to CLOCK_BOOTTIME
+    const uint64_t before_wall = vbi::now_boottime_ns();
+    ASSERT_TRUE(ball_pub.publish_in_place(
+        [&](BallObservation3D& dst) {
+            dst.stamp_ns = sim_ns;
+            dst.frame_idx = 12U;
+            dst.valid = 1U;
+        },
+        sim_ns, 556U));
+    auto rx2 = ball_sub.receive_one();
+    ASSERT_TRUE(rx2.has_value());
+    EXPECT_EQ(rx2->first.sensor_ts_ns, sim_ns);
+    EXPECT_GE(rx2->first.pub_ts_ns, before_wall);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

@@ -46,6 +46,8 @@ class SimControlAdapter:
         bus: ControlBus | None = None,
         trace_logger: TraceLogger | None = None,
         wheel_reorder: tuple[int, int, int, int] | None = None,
+        step_dt_ns: int | None = None,
+        start_ns: int = 1_000_000_000,
     ) -> None:
         if mode not in ("lockstep", "sil"):
             raise ValueError(f"Unsupported SimControlAdapter mode: {mode!r}")
@@ -55,6 +57,8 @@ class SimControlAdapter:
             len(wheel_reorder) != 4 or set(wheel_reorder) != {0, 1, 2, 3}
         ):
             raise ValueError(f"wheel_reorder must be a 4-element permutation: {wheel_reorder!r}")
+        if step_dt_ns is not None and step_dt_ns < 0:
+            raise ValueError(f"step_dt_ns must be non-negative, got {step_dt_ns}")
 
         self._plant_step_fn = plant_step_fn
         self._mode = mode
@@ -62,6 +66,8 @@ class SimControlAdapter:
         self._bus = bus
         self._trace_logger = trace_logger
         self._wheel_reorder = wheel_reorder
+        self._step_dt_ns = step_dt_ns
+        self._start_ns = start_ns
         self._latest_state = ChassisState()
         self._latest_cmd = ControlCommand(mode=ControlMode.CLASSIC)
         self._has_cmd = False
@@ -98,7 +104,12 @@ class SimControlAdapter:
         classic_fallback: ControlCommand | None = None,
     ) -> SimStepResult:
         """Advance one simulation step with SafetyGate enforcement and optional SHM pub/sub."""
-        cur_ns = now_boottime_ns() if now_ns is None else now_ns
+        if now_ns is not None:
+            cur_ns = now_ns
+        elif self._step_dt_ns is not None:
+            cur_ns = self._start_ns + self._step_idx * self._step_dt_ns
+        else:
+            cur_ns = now_boottime_ns()
 
         if self._cmd_sub is not None and (self._mode == "sil" or cmd is None):
             for hdr, rx_cmd in self._cmd_sub.drain():
@@ -128,19 +139,29 @@ class SimControlAdapter:
         self._step_idx += 1
 
         if self._ball_pub is not None:
-            seq_b = self._ball_pub.publish(ball, sensor_ts_ns=cur_ns, trace_id=trace_id)
+            ball_sensor_ts = ball.stamp_ns if ball.stamp_ns != 0 else cur_ns
+            seq_b = self._ball_pub.publish(
+                ball, sensor_ts_ns=ball_sensor_ts, pub_ts_ns=cur_ns, trace_id=trace_id
+            )
             if self._trace_logger is not None:
                 self._trace_logger.on_publish(
-                    TOPIC_BALL_OBS, trace_id=trace_id, seq=seq_b, sensor_ts_ns=cur_ns, pub_ts_ns=cur_ns
+                    TOPIC_BALL_OBS,
+                    trace_id=trace_id,
+                    seq=seq_b,
+                    sensor_ts_ns=ball_sensor_ts,
+                    pub_ts_ns=cur_ns,
                 )
         if self._state_pub is not None:
-            seq_s = self._state_pub.publish(state, sensor_ts_ns=cur_ns, trace_id=trace_id)
+            state_sensor_ts = state.stamp_ns if state.stamp_ns != 0 else cur_ns
+            seq_s = self._state_pub.publish(
+                state, sensor_ts_ns=state_sensor_ts, pub_ts_ns=cur_ns, trace_id=trace_id
+            )
             if self._trace_logger is not None:
                 self._trace_logger.on_publish(
                     TOPIC_CHASSIS_STATE,
                     trace_id=trace_id,
                     seq=seq_s,
-                    sensor_ts_ns=cur_ns,
+                    sensor_ts_ns=state_sensor_ts,
                     pub_ts_ns=cur_ns,
                 )
 

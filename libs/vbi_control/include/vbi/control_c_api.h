@@ -29,6 +29,11 @@ void vbi_ipc_pub_destroy(vbi_ipc_pub_t* pub);
 int vbi_ipc_pub_send(vbi_ipc_pub_t* pub, const void* payload, size_t payload_len,
                      uint64_t sensor_ts_ns, uint64_t trace_id, uint64_t* out_seq);
 
+/// Publish raw bytes with explicit publish timestamp (0 falls back to now_boottime_ns).
+int vbi_ipc_pub_send_with_ts(vbi_ipc_pub_t* pub, const void* payload, size_t payload_len,
+                             uint64_t sensor_ts_ns, uint64_t pub_ts_ns, uint64_t trace_id,
+                             uint64_t* out_seq);
+
 /// Open or create a VBI raw pub/sub service and return a subscriber handle (or NULL on failure).
 vbi_ipc_sub_t* vbi_ipc_sub_open(vbi_ipc_node_t* node, const char* topic, const char* encoding,
                                 const char* schema, const char* schema_hash,

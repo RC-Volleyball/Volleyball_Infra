@@ -227,13 +227,11 @@ class RealChassisAdapter:
             vy=float(classic_xyz[1]),
             wz=float(classic_xyz[2]),
         )
-        classic_delta = (
-            now_ns - classic_stamp_ns
-            if now_ns >= classic_stamp_ns
-            else classic_stamp_ns - now_ns
-        )
-        classic_ok = not (classic_stamp_ns == 0 and now_ns > 0) and (
-            classic_delta <= lim.command_timeout_ns
+        classic_ok = SafetyGate.is_fresh(
+            classic_stamp_ns,
+            now_ns,
+            lim.command_timeout_ns,
+            lim.max_future_skew_ns,
         )
         if not classic_ok or residual_xyz is None:
             return self.step(classic_cmd, chassis_msg, now_ns=now_ns)
