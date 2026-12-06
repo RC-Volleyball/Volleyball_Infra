@@ -14,9 +14,11 @@
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -863,6 +865,442 @@ TEST(VbiBagE2ETest, TriggerTopicAndSplitRecordRollover) {
     const auto d_json = nlohmann::json::parse(disc_rec.stdout_buf);
     EXPECT_EQ(d_json.at("status"), "ok");
     EXPECT_EQ(d_json.at("messages"), 3ULL);
+}
+
+TEST(VbiBagE2ETest, MergePreservesSameNameSchemasWithDifferentEncodingOrData) {
+    TempDir tmp;
+    ASSERT_FALSE(tmp.path().empty());
+
+    auto write_single_msg_bag = [&](const std::filesystem::path& path, const std::string& schema_enc,
+                                    const std::string& schema_data, const std::string& msg_text,
+                                    uint64_t log_ns) {
+        vbi::mcap::Writer w;
+        ASSERT_TRUE(w.open(path).ok);
+        vbi::mcap::Schema s;
+        s.name = "Observation";
+        s.encoding = schema_enc;
+        s.data.assign(schema_data.begin(), schema_data.end());
+        ASSERT_TRUE(w.add_schema(s).ok);
+        vbi::mcap::Channel ch;
+        ch.schema_id = s.id;
+        ch.topic = "/obs";
+        ch.message_encoding = "json";
+        ASSERT_TRUE(w.add_channel(ch).ok);
+        ASSERT_TRUE(w.write_message(ch.id, 1U, log_ns, log_ns,
+                                    reinterpret_cast<const uint8_t*>(msg_text.data()),
+                                    msg_text.size())
+                        .ok);
+        ASSERT_TRUE(w.close().ok);
+    };
+
+    const auto bag_a = tmp.path() / "bag_a.mcap";
+    const auto bag_b = tmp.path() / "bag_b.mcap";
+    const auto bag_c = tmp.path() / "bag_c.mcap";
+    const auto bag_a_dup = tmp.path() / "bag_a_dup.mcap";
+
+    write_single_msg_bag(bag_a, "jsonschema", R"({"type":"integer"})", "7", 1000ULL);
+    write_single_msg_bag(bag_b, "jsonschema", R"({"type":"string"})", R"("good")", 2000ULL);
+    write_single_msg_bag(bag_c, "protobuf", R"({"type":"integer"})", "9", 3000ULL);
+    write_single_msg_bag(bag_a_dup, "jsonschema", R"({"type":"integer"})", "11", 4000ULL);
+
+    const auto merged_path = tmp.path() / "merged_schemas.mcap";
+    std::string out;
+    std::string err;
+    ASSERT_EQ(run_vbi_bag_sync({"merge", "--output", merged_path.string(), bag_a.string(),
+                                bag_b.string(), bag_c.string(), bag_a_dup.string()},
+                               out, err),
+              0)
+        << err;
+
+    vbi::mcap::Reader r;
+    ASSERT_TRUE(r.open(merged_path).ok);
+    EXPECT_EQ(r.schemas().size(), 3U);
+    EXPECT_EQ(r.channels().size(), 3U);
+
+    std::vector<std::tuple<std::string, std::string, std::string>> seen;
+    ASSERT_TRUE(r.read_messages([&](const vbi::mcap::Message& m, const vbi::mcap::Channel&,
+                                    const vbi::mcap::Schema* s) -> bool {
+                     EXPECT_NE(s, nullptr);
+                     seen.emplace_back(
+                         s ? s->encoding : std::string{},
+                         s ? std::string(s->data.begin(), s->data.end()) : std::string{},
+                         std::string(m.data.begin(), m.data.end()));
+                     return true;
+                 }).ok);
+    ASSERT_EQ(seen.size(), 4U);
+    EXPECT_EQ(seen[0], std::make_tuple(std::string("jsonschema"),
+                                       std::string(R"({"type":"integer"})"), std::string("7")));
+    EXPECT_EQ(seen[1], std::make_tuple(std::string("jsonschema"),
+                                       std::string(R"({"type":"string"})"), std::string(R"("good")")));
+    EXPECT_EQ(seen[2], std::make_tuple(std::string("protobuf"),
+                                       std::string(R"({"type":"integer"})"), std::string("9")));
+    EXPECT_EQ(seen[3], std::make_tuple(std::string("jsonschema"),
+                                       std::string(R"({"type":"integer"})"), std::string("11")));
+
+    // Extract & split must also preserve all 3 schemas/channels.
+    const auto ext_path = tmp.path() / "extracted_schemas.mcap";
+    ASSERT_EQ(
+        run_vbi_bag_sync({"extract", "--output", ext_path.string(), merged_path.string()}, out, err),
+        0)
+        << err;
+    vbi::mcap::Reader ext_r;
+    ASSERT_TRUE(ext_r.open(ext_path).ok);
+    EXPECT_EQ(ext_r.schemas().size(), 3U);
+    EXPECT_EQ(ext_r.channels().size(), 3U);
+
+    const auto split_prefix = tmp.path() / "split_schemas";
+    ASSERT_EQ(run_vbi_bag_sync({"split", "--output", split_prefix.string(), "--split-bytes",
+                                "100000", merged_path.string()},
+                               out, err),
+              0)
+        << err;
+    const auto split_json = nlohmann::json::parse(out);
+    const auto parts = split_json.at("outputs").get<std::vector<std::string>>();
+    ASSERT_EQ(parts.size(), 1U);
+    vbi::mcap::Reader split_r;
+    ASSERT_TRUE(split_r.open(parts[0]).ok);
+    EXPECT_EQ(split_r.schemas().size(), 3U);
+    EXPECT_EQ(split_r.channels().size(), 3U);
+}
+
+TEST(VbiBagE2ETest, PreservesPublishTimeDistinctFromSensorTsAndVirtualClock) {
+    iox2::set_log_level_from_env_or(iox2::LogLevel::Warn);
+    TempDir tmp;
+    ASSERT_FALSE(tmp.path().empty());
+    const auto iox_root = tmp.path() / "iox_ts";
+    const auto replay_root = tmp.path() / "iox_ts_replay";
+    std::filesystem::create_directories(iox_root);
+    std::filesystem::create_directories(replay_root);
+
+    auto node = make_test_node(iox_root);
+    vbi::PubSubOptions pub_opts;
+    pub_opts.subscriber_max_buffer_size = 32U;
+    const vbi::ServiceDescriptor stereo_desc{"rgb8", "raw_image", "stereo12b"};
+    auto svc_stereo = vbi::open_or_create_pub_sub(node, "/e2e/ts_stereo", stereo_desc, pub_opts).value();
+    auto pub_stereo = svc_stereo.publisher_builder().initial_max_slice_len(4096U).create().value();
+
+    const auto rec_path = tmp.path() / "ts_v2.mcap";
+    ChildProc recorder = spawn_vbi_bag({
+        "record",
+        "--root-path",
+        iox_root.string(),
+        "--topic",
+        "/e2e/ts_stereo",
+        "--output",
+        rec_path.string(),
+    });
+    const uint64_t sub_deadline = vbi::now_boottime_ns() + 5000000000ULL;
+    while (svc_stereo.dynamic_config().number_of_subscribers() == 0U) {
+        ASSERT_LT(vbi::now_boottime_ns(), sub_deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    constexpr uint32_t kW = 4U;
+    constexpr uint32_t kH = 4U;
+    constexpr uint32_t kC = 3U;
+    constexpr std::size_t kBytes =
+        sizeof(TestStereoImageHeader) + static_cast<std::size_t>(kW) * kH * kC;
+
+    const uint64_t wall_now = vbi::now_boottime_ns();
+    const uint64_t expected_sensor_ts[2] = {
+        wall_now - 100000000ULL, // boottime sensor_ts 100ms earlier than pub_ts
+        1000000000ULL,           // SIL virtual clock sensor_ts = 1.00s
+    };
+    const uint64_t expected_pub_ts[2] = {
+        wall_now,                // boottime pub_ts
+        1020000000ULL,           // SIL virtual clock pub_ts = 1.02s (<< log_time)
+    };
+    const uint64_t expected_trace_id[2] = {7001ULL, 7002ULL};
+
+    for (std::size_t i = 0U; i < 2U; ++i) {
+        auto s = pub_stereo.loan_slice_uninit(kBytes).value();
+        TestStereoImageHeader shdr{kW, kH, kC};
+        std::memcpy(s.payload_mut().data(), &shdr, sizeof(shdr));
+        std::memset(s.payload_mut().data() + sizeof(shdr), static_cast<int>(0x20U + i),
+                    kBytes - sizeof(shdr));
+        auto& hdr = s.user_header_mut();
+        hdr.seq = static_cast<uint64_t>(i + 1U);
+        hdr.sensor_ts_ns = expected_sensor_ts[i];
+        hdr.pub_ts_ns = expected_pub_ts[i];
+        hdr.trace_id = expected_trace_id[i];
+        hdr.source_hash = vbi::fnv1a_64("cam_src");
+        hdr.payload_bytes = static_cast<uint32_t>(kBytes);
+        ASSERT_TRUE(iox2::send(iox2::assume_init(std::move(s))).has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    ASSERT_EQ(::kill(recorder.pid, SIGINT), 0);
+    ASSERT_EQ(wait_child_exit(recorder), 0) << "stderr: " << recorder.stderr_buf;
+
+    vbi::mcap::Reader r;
+    ASSERT_TRUE(r.open(rec_path).ok);
+    bool saw_fmt_v2 = false;
+    for (const auto& m : r.metadata()) {
+        if (m.name == "vbi.bag.format" && m.metadata.count("format_version") &&
+            m.metadata.at("format_version") == "2") {
+            saw_fmt_v2 = true;
+        }
+    }
+    EXPECT_TRUE(saw_fmt_v2);
+    ASSERT_EQ(r.attachments().size(), 1U);
+    EXPECT_EQ(r.attachments()[0].name, "vbi.msg_meta.v1");
+
+    std::vector<vbi::mcap::Message> msgs;
+    ASSERT_TRUE(r.read_messages([&](const vbi::mcap::Message& msg, const vbi::mcap::Channel&,
+                                    const vbi::mcap::Schema*) -> bool {
+                     msgs.push_back(msg);
+                     return true;
+                 }).ok);
+    ASSERT_EQ(msgs.size(), 2U);
+    EXPECT_EQ(msgs[0].publish_time, expected_pub_ts[0]);
+    EXPECT_GE(msgs[0].log_time, msgs[0].publish_time);
+    EXPECT_EQ(msgs[1].publish_time, expected_pub_ts[1]);
+    EXPECT_GT(msgs[1].log_time, msgs[1].publish_time);
+
+    std::string out;
+    std::string err;
+    ASSERT_EQ(run_vbi_bag_sync({"info", "--json", rec_path.string()}, out, err), 0) << err;
+    const auto info_json = nlohmann::json::parse(out);
+    EXPECT_EQ(info_json.at("format_version"), 2);
+    EXPECT_EQ(info_json.at("publish_time_semantics"), "pub_ts_ns");
+
+    const auto csv_path = tmp.path() / "ts_v2.csv";
+    ASSERT_EQ(run_vbi_bag_sync({"export-csv", "--output", csv_path.string(), rec_path.string()}, out,
+                               err),
+              0)
+        << err;
+    {
+        std::ifstream cf(csv_path);
+        std::string line;
+        ASSERT_TRUE(std::getline(cf, line));
+        ASSERT_TRUE(std::getline(cf, line));
+        EXPECT_NE(line.find(std::to_string(expected_pub_ts[0]) + "," +
+                            std::to_string(expected_sensor_ts[0]) + "," +
+                            std::to_string(expected_trace_id[0])),
+                  std::string::npos);
+        ASSERT_TRUE(std::getline(cf, line));
+        EXPECT_NE(line.find(std::to_string(expected_pub_ts[1]) + "," +
+                            std::to_string(expected_sensor_ts[1]) + "," +
+                            std::to_string(expected_trace_id[1])),
+                  std::string::npos);
+    }
+
+    const auto img_dir = tmp.path() / "ts_imgs";
+    ASSERT_EQ(run_vbi_bag_sync({"export-image", "--output", img_dir.string(), rec_path.string()},
+                               out, err),
+              0)
+        << err;
+    {
+        std::ifstream ff(img_dir / "frames.csv");
+        std::string line;
+        ASSERT_TRUE(std::getline(ff, line));
+        ASSERT_TRUE(std::getline(ff, line));
+        EXPECT_NE(line.find(std::to_string(expected_sensor_ts[0]) + "," +
+                            std::to_string(expected_pub_ts[0])),
+                  std::string::npos);
+        ASSERT_TRUE(std::getline(ff, line));
+        EXPECT_NE(line.find(std::to_string(expected_sensor_ts[1]) + "," +
+                            std::to_string(expected_pub_ts[1])),
+                  std::string::npos);
+    }
+
+    // Play back v2 bag and verify original sensor_ts_ns & trace_id are restored while pub_ts_ns is fresh.
+    auto replay_node = make_test_node(replay_root);
+    auto replay_svc =
+        vbi::open_or_create_pub_sub(replay_node, "/replay/ts_stereo", stereo_desc, pub_opts).value();
+    auto replay_sub = replay_svc.subscriber_builder().create().value();
+    std::vector<vbi::MsgHeader> rx_hdrs;
+    std::atomic<bool> play_done{false};
+    std::thread rx_thread([&]() {
+        const uint64_t dl = vbi::now_boottime_ns() + 5000000000ULL;
+        while (rx_hdrs.size() < 2U && vbi::now_boottime_ns() < dl) {
+            while (auto s = replay_sub.receive().value()) {
+                if (vbi::valid_header(s->user_header())) {
+                    rx_hdrs.push_back(s->user_header());
+                }
+            }
+            if (play_done.load() && rx_hdrs.size() >= 2U) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+    const int play_rc = run_vbi_bag_sync({"play", "--root-path", replay_root.string(), "--rate",
+                                          "0", "--remap", "/e2e/ts_stereo:=/replay/ts_stereo",
+                                          rec_path.string()},
+                                         out, err);
+    play_done.store(true);
+    rx_thread.join();
+    ASSERT_EQ(play_rc, 0) << err;
+    ASSERT_EQ(rx_hdrs.size(), 2U);
+    EXPECT_EQ(rx_hdrs[0].sensor_ts_ns, expected_sensor_ts[0]);
+    EXPECT_EQ(rx_hdrs[0].trace_id, expected_trace_id[0]);
+    EXPECT_GE(rx_hdrs[0].pub_ts_ns, wall_now);
+    EXPECT_EQ(rx_hdrs[1].sensor_ts_ns, expected_sensor_ts[1]);
+    EXPECT_EQ(rx_hdrs[1].trace_id, expected_trace_id[1]);
+
+    // Synthetic legacy v1 bag (no vbi.bag.format metadata): info identifies v1 and play falls back to publish_time.
+    const auto v1_path = tmp.path() / "legacy_v1.mcap";
+    {
+        vbi::mcap::Writer w;
+        ASSERT_TRUE(w.open(v1_path).ok);
+        vbi::mcap::Schema s{0U, "raw_image", "rgb8", {}};
+        ASSERT_TRUE(w.add_schema(s).ok);
+        vbi::mcap::Channel ch{0U, s.id, "/e2e/v1_img", "rgb8", {}};
+        ASSERT_TRUE(w.add_channel(ch).ok);
+        const std::vector<uint8_t> raw(4U, 0x77U);
+        ASSERT_TRUE(w.write_message(ch.id, 1U, 9000000000ULL, 8888000000ULL, raw.data(), raw.size()).ok);
+        ASSERT_TRUE(w.close().ok);
+    }
+    ASSERT_EQ(run_vbi_bag_sync({"info", "--json", v1_path.string()}, out, err), 0) << err;
+    const auto v1_info = nlohmann::json::parse(out);
+    EXPECT_EQ(v1_info.at("format_version"), 1);
+    EXPECT_EQ(v1_info.at("publish_time_semantics"), "legacy_sensor_ts");
+
+    auto v1_svc =
+        vbi::open_or_create_pub_sub(replay_node, "/replay/v1_img", stereo_desc, pub_opts).value();
+    auto v1_sub = v1_svc.subscriber_builder().create().value();
+    std::vector<vbi::MsgHeader> v1_hdrs;
+    std::atomic<bool> v1_done{false};
+    std::thread v1_rx([&]() {
+        const uint64_t dl = vbi::now_boottime_ns() + 5000000000ULL;
+        while (v1_hdrs.empty() && vbi::now_boottime_ns() < dl) {
+            while (auto s = v1_sub.receive().value()) {
+                if (vbi::valid_header(s->user_header())) {
+                    v1_hdrs.push_back(s->user_header());
+                }
+            }
+            if (v1_done.load() && !v1_hdrs.empty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+    ASSERT_EQ(run_vbi_bag_sync({"play", "--root-path", replay_root.string(), "--rate", "0",
+                                "--remap", "/e2e/v1_img:=/replay/v1_img", v1_path.string()},
+                               out, err),
+              0)
+        << err;
+    v1_done.store(true);
+    v1_rx.join();
+    ASSERT_EQ(v1_hdrs.size(), 1U);
+    EXPECT_EQ(v1_hdrs[0].sensor_ts_ns, 8888000000ULL);
+}
+
+TEST(VbiBagE2ETest, MultiPublisherSameTopicPerSourceSeqTrackingAndRestart) {
+    iox2::set_log_level_from_env_or(iox2::LogLevel::Warn);
+    TempDir tmp;
+    ASSERT_FALSE(tmp.path().empty());
+    const auto iox_root = tmp.path() / "iox_multi";
+    std::filesystem::create_directories(iox_root);
+
+    auto node = make_test_node(iox_root);
+    vbi::PubSubOptions pub_opts;
+    pub_opts.subscriber_max_buffer_size = 32U;
+    const vbi::ServiceDescriptor desc{"raw", "vbi.test.Multi", "4b"};
+    auto svc = vbi::open_or_create_pub_sub(node, "/e2e/multi_pub", desc, pub_opts).value();
+    auto pub_a = svc.publisher_builder().initial_max_slice_len(64U).create().value();
+    auto pub_b = svc.publisher_builder().initial_max_slice_len(64U).create().value();
+
+    const uint64_t hash_a = vbi::fnv1a_64("pub_A");
+    const uint64_t hash_b = vbi::fnv1a_64("pub_B");
+
+    auto send_msg = [&](auto& pub, uint64_t seq, uint64_t source_hash) {
+        auto s = pub.loan_slice_uninit(4U).value();
+        std::memset(s.payload_mut().data(), static_cast<int>(seq & 0xFFU), 4U);
+        auto& hdr = s.user_header_mut();
+        hdr.seq = seq;
+        hdr.sensor_ts_ns = vbi::now_boottime_ns();
+        hdr.pub_ts_ns = hdr.sensor_ts_ns;
+        hdr.source_hash = source_hash;
+        hdr.payload_bytes = 4U;
+        ASSERT_TRUE(iox2::send(iox2::assume_init(std::move(s))).has_value());
+    };
+
+    // Part 1: Interleaved A1, A2, A3, B1, A4 -> zero drops, zero gaps.
+    const auto rec_interleaved = tmp.path() / "multi_ok.mcap";
+    {
+        ChildProc rec = spawn_vbi_bag({
+            "record",
+            "--root-path",
+            iox_root.string(),
+            "--topic",
+            "/e2e/multi_pub",
+            "--output",
+            rec_interleaved.string(),
+        });
+        const uint64_t dl = vbi::now_boottime_ns() + 5000000000ULL;
+        while (svc.dynamic_config().number_of_subscribers() == 0U) {
+            ASSERT_LT(vbi::now_boottime_ns(), dl);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        send_msg(pub_a, 1U, hash_a);
+        send_msg(pub_a, 2U, hash_a);
+        send_msg(pub_a, 3U, hash_a);
+        send_msg(pub_b, 1U, hash_b);
+        send_msg(pub_a, 4U, hash_a);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        ASSERT_EQ(::kill(rec.pid, SIGINT), 0);
+        ASSERT_EQ(wait_child_exit(rec), 0) << rec.stderr_buf;
+        const auto rj = nlohmann::json::parse(rec.stdout_buf);
+        EXPECT_EQ(rj.at("messages"), 5ULL);
+        EXPECT_EQ(rj.at("dropped"), 0ULL);
+        EXPECT_EQ(rj.at("sequence_gaps"), 0ULL);
+    }
+
+    std::string out;
+    std::string err;
+    ASSERT_EQ(run_vbi_bag_sync({"info", "--json", rec_interleaved.string()}, out, err), 0) << err;
+    const auto info_ok = nlohmann::json::parse(out);
+    EXPECT_EQ(info_ok.at("total_sequence_gaps"), 0ULL);
+    EXPECT_EQ(info_ok.at("channel_count"), 2ULL);
+    std::set<std::string> seen_hashes;
+    for (const auto& ch : info_ok.at("channels")) {
+        EXPECT_EQ(ch.at("topic"), "/e2e/multi_pub");
+        ASSERT_TRUE(ch.at("metadata").contains("vbi.source_hash"));
+        seen_hashes.insert(ch.at("metadata").at("vbi.source_hash").get<std::string>());
+    }
+    EXPECT_EQ(seen_hashes.size(), 2U);
+
+    // Part 2: Real gap (A5->A7 = 1 gap) + duplicate (A7) + restart (A1, A2) -> exactly 1 gap.
+    const auto rec_gap = tmp.path() / "multi_gap.mcap";
+    {
+        ChildProc rec = spawn_vbi_bag({
+            "record",
+            "--root-path",
+            iox_root.string(),
+            "--topic",
+            "/e2e/multi_pub",
+            "--output",
+            rec_gap.string(),
+        });
+        const uint64_t dl = vbi::now_boottime_ns() + 5000000000ULL;
+        while (svc.dynamic_config().number_of_subscribers() == 0U) {
+            ASSERT_LT(vbi::now_boottime_ns(), dl);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        send_msg(pub_a, 5U, hash_a);
+        send_msg(pub_a, 7U, hash_a); // 1 gap (6 missing)
+        send_msg(pub_a, 7U, hash_a); // duplicate
+        send_msg(pub_a, 1U, hash_a); // restart reset
+        send_msg(pub_a, 2U, hash_a);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        ASSERT_EQ(::kill(rec.pid, SIGINT), 0);
+        ASSERT_EQ(wait_child_exit(rec), 0) << rec.stderr_buf;
+        const auto rj = nlohmann::json::parse(rec.stdout_buf);
+        EXPECT_EQ(rj.at("messages"), 5ULL);
+        EXPECT_EQ(rj.at("sequence_gaps"), 1ULL);
+    }
+    ASSERT_EQ(run_vbi_bag_sync({"info", "--json", rec_gap.string()}, out, err), 0) << err;
+    const auto info_gap = nlohmann::json::parse(out);
+    EXPECT_EQ(info_gap.at("total_sequence_gaps"), 1ULL);
+    EXPECT_EQ(info_gap.at("total_sequence_resets"), 1ULL);
+    EXPECT_EQ(info_gap.at("total_duplicate_sequences"), 1ULL);
 }
 
 } // namespace

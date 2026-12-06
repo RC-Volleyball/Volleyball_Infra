@@ -18,7 +18,9 @@
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 
 #include "bag_common.hpp"
@@ -114,6 +116,15 @@ struct TopicSnapshot {
     vbi::ServiceDescriptor desc;
 };
 
+struct SourceSeqState {
+    bool has_last_seq{false};
+    uint64_t last_seq{0U};
+    uint64_t gaps{0U};
+    uint64_t resets{0U};
+    uint64_t duplicates{0U};
+    uint64_t rx_count{0U};
+};
+
 struct TopicSubscription {
     std::string topic;
     bool required{true};
@@ -128,11 +139,15 @@ struct TopicSubscription {
     bool subscribed{false};
 
     uint64_t rx_count{0U};
-    uint64_t written_count{0U};
-    uint64_t seq_gaps{0U};
-    bool has_last_seq{false};
-    uint64_t last_seq{0U};
-    uint16_t channel_id{0U};
+    std::unordered_map<uint64_t, SourceSeqState> source_seq_states;
+
+    [[nodiscard]] uint64_t total_seq_gaps() const noexcept {
+        uint64_t total = 0U;
+        for (const auto& kv : source_seq_states) {
+            total += kv.second.gaps;
+        }
+        return total;
+    }
 };
 
 struct RecordedSample {
@@ -140,6 +155,10 @@ struct RecordedSample {
     uint32_t sequence{0U};
     uint64_t log_time{0U};
     uint64_t publish_time{0U};
+    uint64_t sensor_ts_ns{0U};
+    uint64_t trace_id{0U};
+    uint64_t source_hash{0U};
+    uint16_t flags{0U};
     std::vector<uint8_t> data;
 };
 
@@ -221,7 +240,7 @@ class WriterManager {
             }
         }
         uint16_t cid = 0U;
-        vbi::mcap::Status est = ensure_channel(*s.topic, cid);
+        vbi::mcap::Status est = ensure_channel(*s.topic, s.source_hash, cid);
         if (!est) {
             return est;
         }
@@ -230,9 +249,20 @@ class WriterManager {
         if (!wst) {
             return wst;
         }
-        auto& ws = written_stats_[s.topic->topic_idx];
+        msg_meta_entries_.push_back(MsgMetaEntry{
+            cid,
+            s.flags,
+            s.sequence,
+            s.log_time,
+            s.sensor_ts_ns,
+            s.trace_id,
+        });
+        auto& ws = written_stats_[std::make_pair(s.topic->topic_idx, s.source_hash)];
+        ws.topic_idx = s.topic->topic_idx;
+        ws.source_hash = s.source_hash;
         ws.channel_id = cid;
         ++ws.count;
+        written_topics_.insert(s.topic->topic_idx);
         ++total_messages_;
         return vbi::mcap::Status::Ok();
     }
@@ -243,28 +273,36 @@ class WriterManager {
             if (!ost) {
                 return ost;
             }
+        }
+        if (writer_.is_open()) {
             for (std::size_t i = 0U; i < subs.size(); ++i) {
-                if (subs[i].subscribed && subs[i].snapshot != nullptr) {
+                if (subs[i].subscribed && subs[i].snapshot != nullptr &&
+                    written_topics_.find(i) == written_topics_.end()) {
                     uint16_t cid = 0U;
-                    vbi::mcap::Status est = ensure_channel(*subs[i].snapshot, cid);
+                    vbi::mcap::Status est = ensure_channel(*subs[i].snapshot, 0ULL, cid);
                     if (!est) {
                         return est;
                     }
-                    written_stats_[i].channel_id = cid;
+                    auto& ws = written_stats_[std::make_pair(i, 0ULL)];
+                    ws.topic_idx = i;
+                    ws.source_hash = 0ULL;
+                    ws.channel_id = cid;
                 }
             }
         }
-        vbi::mcap::Status cst = close_current_part();
-        if (!cst) {
-            return cst;
-        }
-        for (const auto& kv : written_stats_) {
-            if (kv.first < subs.size()) {
-                subs[kv.first].channel_id = kv.second.channel_id;
-                subs[kv.first].written_count = kv.second.count;
-            }
-        }
-        return vbi::mcap::Status::Ok();
+        return close_current_part();
+    }
+
+    struct WrittenChannelStats {
+        std::size_t topic_idx{0U};
+        uint64_t source_hash{0U};
+        uint16_t channel_id{0U};
+        uint64_t count{0U};
+    };
+
+    [[nodiscard]] const std::map<std::pair<std::size_t, uint64_t>, WrittenChannelStats>&
+    written_stats() const noexcept {
+        return written_stats_;
     }
 
     [[nodiscard]] const std::vector<std::filesystem::path>& outputs() const noexcept {
@@ -273,6 +311,9 @@ class WriterManager {
     [[nodiscard]] uint64_t total_messages() const noexcept { return total_messages_; }
 
   private:
+    using SchemaKey = std::tuple<std::string, std::string, std::vector<uint8_t>>;
+    using ChannelKey = std::pair<std::size_t, uint64_t>;
+
     std::filesystem::path next_part_path() const {
         if (split_bytes_ > 0U) {
             return make_split_part_path(output_path_, part_idx_);
@@ -289,6 +330,7 @@ class WriterManager {
     vbi::mcap::Status open_next_part() {
         active_schemas_.clear();
         active_channels_.clear();
+        msg_meta_entries_.clear();
         vbi::mcap::WriterOptions wopts;
         wopts.profile = "vbi";
         wopts.library = "vbi-mcap";
@@ -301,12 +343,26 @@ class WriterManager {
         wopts.chunk_size_bytes = chunk_size_bytes_;
         wopts.compression = compression_;
         const auto part_path = next_part_path();
-        return writer_.open(part_path, wopts);
+        vbi::mcap::Status ost = writer_.open(part_path, wopts);
+        if (!ost) {
+            return ost;
+        }
+        return writer_.add_metadata(make_v2_bag_metadata());
     }
 
     vbi::mcap::Status close_current_part() {
         if (!writer_.is_open()) {
             return vbi::mcap::Status::Ok();
+        }
+        if (!msg_meta_entries_.empty()) {
+            vbi::mcap::Status ast =
+                writer_.add_attachment(make_msg_meta_attachment(msg_meta_entries_));
+            if (!ast) {
+                writer_.abort();
+                msg_meta_entries_.clear();
+                return ast;
+            }
+            msg_meta_entries_.clear();
         }
         const auto finished_path = writer_.output_path();
         vbi::mcap::Status st = writer_.close();
@@ -318,8 +374,10 @@ class WriterManager {
         return vbi::mcap::Status::Ok();
     }
 
-    vbi::mcap::Status ensure_channel(const TopicSnapshot& snap, uint16_t& out_cid) {
-        auto ch_it = active_channels_.find(snap.topic_idx);
+    vbi::mcap::Status ensure_channel(const TopicSnapshot& snap, uint64_t source_hash,
+                                     uint16_t& out_cid) {
+        const ChannelKey ckey{snap.topic_idx, source_hash};
+        auto ch_it = active_channels_.find(ckey);
         if (ch_it != active_channels_.end()) {
             out_cid = ch_it->second;
             return vbi::mcap::Status::Ok();
@@ -331,28 +389,30 @@ class WriterManager {
                 vbi::cdr::normalize_type_name(snap.desc.schema);
             const std::string schema_name =
                 canonical_schema.empty() ? snap.desc.schema : std::string(canonical_schema);
-            auto s_it = active_schemas_.find(schema_name);
+            std::string schema_enc;
+            std::vector<uint8_t> schema_bytes;
+            if (const auto embedded = vbi::cdr::schema_text(schema_name); embedded.has_value()) {
+                schema_enc = "ros2msg";
+                schema_bytes.assign(embedded->begin(), embedded->end());
+            } else {
+                schema_enc = (snap.desc.encoding == "cdr") ? std::string{} : snap.desc.encoding;
+                schema_bytes = load_schema_bytes(schema_dir_, schema_name, schema_enc);
+            }
+            const SchemaKey skey{schema_name, schema_enc, schema_bytes};
+            auto s_it = active_schemas_.find(skey);
             if (s_it != active_schemas_.end()) {
                 schema_id = s_it->second;
             } else {
                 vbi::mcap::Schema schema;
                 schema.name = schema_name;
-                if (const auto embedded = vbi::cdr::schema_text(schema_name);
-                    embedded.has_value()) {
-                    schema.encoding = "ros2msg";
-                    schema.data.assign(embedded->begin(), embedded->end());
-                } else {
-                    std::string schema_enc =
-                        (snap.desc.encoding == "cdr") ? std::string{} : snap.desc.encoding;
-                    schema.data = load_schema_bytes(schema_dir_, schema_name, schema_enc);
-                    schema.encoding = std::move(schema_enc);
-                }
+                schema.encoding = std::move(schema_enc);
+                schema.data = std::move(schema_bytes);
                 vbi::mcap::Status sst = writer_.add_schema(schema);
                 if (!sst) {
                     return sst;
                 }
                 schema_id = schema.id;
-                active_schemas_.emplace(schema_name, schema_id);
+                active_schemas_.emplace(skey, schema_id);
             }
         }
 
@@ -367,19 +427,17 @@ class WriterManager {
         if (!snap.desc.schema_hash.empty()) {
             ch.metadata[vbi::kAttrSchemaHash] = snap.desc.schema_hash;
         }
+        if (source_hash != 0U) {
+            ch.metadata[kMetaSourceHash] = format_source_hash_hex(source_hash);
+        }
         vbi::mcap::Status cst = writer_.add_channel(ch);
         if (!cst) {
             return cst;
         }
-        active_channels_.emplace(snap.topic_idx, ch.id);
+        active_channels_.emplace(ckey, ch.id);
         out_cid = ch.id;
         return vbi::mcap::Status::Ok();
     }
-
-    struct WrittenTopicStats {
-        uint16_t channel_id{0U};
-        uint64_t count{0U};
-    };
 
     std::filesystem::path output_path_;
     uint64_t split_bytes_{0U};
@@ -390,9 +448,11 @@ class WriterManager {
     bool use_chunks_{true};
     vbi::mcap::Writer writer_;
     std::size_t part_idx_{0U};
-    std::unordered_map<std::string, uint16_t> active_schemas_;
-    std::unordered_map<std::size_t, uint16_t> active_channels_;
-    std::unordered_map<std::size_t, WrittenTopicStats> written_stats_;
+    std::map<SchemaKey, uint16_t> active_schemas_;
+    std::map<ChannelKey, uint16_t> active_channels_;
+    std::map<ChannelKey, WrittenChannelStats> written_stats_;
+    std::set<std::size_t> written_topics_;
+    std::vector<MsgMetaEntry> msg_meta_entries_;
     std::vector<std::filesystem::path> outputs_;
     uint64_t total_messages_{0U};
 };
@@ -505,16 +565,45 @@ nlohmann::json build_receipt(const std::string& status, const WriterManager* wm,
     uint64_t total_gaps = 0U;
     nlohmann::json ch_arr = nlohmann::json::array();
     for (const auto& ts : subs) {
-        total_gaps += ts.seq_gaps;
-        if (ts.subscribed || ts.written_count > 0U) {
-            ch_arr.push_back({
-                {"id", ts.channel_id},
+        total_gaps += ts.total_seq_gaps();
+    }
+    if (wm != nullptr) {
+        for (const auto& kv : wm->written_stats()) {
+            const auto& ws = kv.second;
+            if (ws.topic_idx >= subs.size()) {
+                continue;
+            }
+            const auto& ts = subs[ws.topic_idx];
+            uint64_t src_gaps = 0U;
+            auto sit = ts.source_seq_states.find(ws.source_hash);
+            if (sit != ts.source_seq_states.end()) {
+                src_gaps = sit->second.gaps;
+            }
+            nlohmann::json ch_obj = {
+                {"id", ws.channel_id},
                 {"topic", ts.topic},
                 {"schema", ts.desc.schema},
                 {"encoding", ts.desc.encoding},
-                {"messages", ts.written_count},
-                {"gaps", ts.seq_gaps},
-            });
+                {"messages", ws.count},
+                {"gaps", src_gaps},
+            };
+            if (ws.source_hash != 0U) {
+                ch_obj["source_hash"] = format_source_hash_hex(ws.source_hash);
+            }
+            ch_arr.push_back(std::move(ch_obj));
+        }
+    } else {
+        for (const auto& ts : subs) {
+            if (ts.subscribed) {
+                ch_arr.push_back({
+                    {"id", 0U},
+                    {"topic", ts.topic},
+                    {"schema", ts.desc.schema},
+                    {"encoding", ts.desc.encoding},
+                    {"messages", 0U},
+                    {"gaps", ts.total_seq_gaps()},
+                });
+            }
         }
     }
     j["sequence_gaps"] = total_gaps;
@@ -669,17 +758,27 @@ int run_record(const RecordOptions& opts) {
                 ++dropped;
                 continue;
             }
-            if (ts.has_last_seq && hdr.seq > ts.last_seq + 1U) {
-                ts.seq_gaps += (hdr.seq - ts.last_seq - 1U);
+            auto& sst = ts.source_seq_states[hdr.source_hash];
+            ++sst.rx_count;
+            if (!sst.has_last_seq) {
+                sst.has_last_seq = true;
+                sst.last_seq = hdr.seq;
+            } else if (hdr.seq > sst.last_seq) {
+                const uint64_t diff = hdr.seq - sst.last_seq;
+                if (diff > 1ULL) {
+                    sst.gaps += (diff - 1ULL);
+                }
+                sst.last_seq = hdr.seq;
+            } else if (hdr.seq == sst.last_seq) {
+                ++sst.duplicates;
+            } else {
+                ++sst.resets;
+                sst.last_seq = hdr.seq;
             }
-            ts.last_seq = hdr.seq;
-            ts.has_last_seq = true;
             ++ts.rx_count;
 
             const uint64_t log_t = vbi::now_boottime_ns();
-            const uint64_t pub_t = (hdr.sensor_ts_ns != 0U)
-                                       ? hdr.sensor_ts_ns
-                                       : ((hdr.pub_ts_ns != 0U) ? hdr.pub_ts_ns : log_t);
+            const uint64_t pub_t = (hdr.pub_ts_ns != 0U) ? hdr.pub_ts_ns : log_t;
             const auto payload = sample.payload();
             const std::size_t nbytes = payload.number_of_bytes();
 
@@ -688,6 +787,10 @@ int run_record(const RecordOptions& opts) {
             rs.sequence = static_cast<uint32_t>(hdr.seq);
             rs.log_time = log_t;
             rs.publish_time = pub_t;
+            rs.sensor_ts_ns = hdr.sensor_ts_ns;
+            rs.trace_id = hdr.trace_id;
+            rs.source_hash = hdr.source_hash;
+            rs.flags = hdr.flags;
             if (nbytes > 0U && payload.data() != nullptr) {
                 rs.data.assign(payload.data(), payload.data() + nbytes);
             }

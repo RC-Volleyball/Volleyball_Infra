@@ -348,6 +348,51 @@ void encode_summary_offset(const SummaryOffset& so, std::vector<uint8_t>& body) 
     append_u64(body, so.group_length);
 }
 
+Status encode_metadata(const Metadata& meta, std::vector<uint8_t>& body) {
+    body.clear();
+    if (!append_string(body, meta.name) || !append_string_map(body, meta.metadata)) {
+        return Status::Error("metadata field exceeds uint32 length");
+    }
+    return Status::Ok();
+}
+
+Status encode_metadata_index(const MetadataIndex& mi, std::vector<uint8_t>& body) {
+    body.clear();
+    append_u64(body, mi.offset);
+    append_u64(body, mi.length);
+    if (!append_string(body, mi.name)) {
+        return Status::Error("metadata_index name exceeds uint32 length");
+    }
+    return Status::Ok();
+}
+
+Status encode_attachment(const Attachment& att, bool compute_crc, std::vector<uint8_t>& body) {
+    body.clear();
+    append_u64(body, att.log_time);
+    append_u64(body, att.create_time);
+    if (!append_string(body, att.name) || !append_string(body, att.media_type)) {
+        return Status::Error("attachment header string exceeds uint32 length");
+    }
+    append_u64(body, static_cast<uint64_t>(att.data.size()));
+    body.insert(body.end(), att.data.begin(), att.data.end());
+    const uint32_t att_crc = compute_crc ? crc32(body.data(), body.size()) : att.crc;
+    append_u32(body, att_crc);
+    return Status::Ok();
+}
+
+Status encode_attachment_index(const AttachmentIndex& ai, std::vector<uint8_t>& body) {
+    body.clear();
+    append_u64(body, ai.offset);
+    append_u64(body, ai.length);
+    append_u64(body, ai.log_time);
+    append_u64(body, ai.create_time);
+    append_u64(body, ai.data_size);
+    if (!append_string(body, ai.name) || !append_string(body, ai.media_type)) {
+        return Status::Error("attachment_index string exceeds uint32 length");
+    }
+    return Status::Ok();
+}
+
 Status decode_header(const uint8_t* data, std::size_t len, Header& out) {
     ByteReader r(data, len);
     if (!r.read_string(out.profile) || !r.read_string(out.library) || r.remaining() != 0U) {
@@ -471,6 +516,58 @@ Status decode_summary_offset(const uint8_t* data, std::size_t len, SummaryOffset
     if (!r.read_u8(out.group_opcode) || !r.read_u64(out.group_start) ||
         !r.read_u64(out.group_length) || r.remaining() != 0U) {
         return Status::Error("malformed SummaryOffset record");
+    }
+    return Status::Ok();
+}
+
+Status decode_metadata(const uint8_t* data, std::size_t len, Metadata& out) {
+    ByteReader r(data, len);
+    if (!r.read_string(out.name) || !r.read_string_map(out.metadata) || r.remaining() != 0U) {
+        return Status::Error("malformed Metadata record");
+    }
+    return Status::Ok();
+}
+
+Status decode_metadata_index(const uint8_t* data, std::size_t len, MetadataIndex& out) {
+    ByteReader r(data, len);
+    if (!r.read_u64(out.offset) || !r.read_u64(out.length) || !r.read_string(out.name) ||
+        r.remaining() != 0U) {
+        return Status::Error("malformed MetadataIndex record");
+    }
+    return Status::Ok();
+}
+
+Status decode_attachment(const uint8_t* data, std::size_t len, bool validate_crc, Attachment& out) {
+    ByteReader r(data, len);
+    const uint8_t* payload_ptr = nullptr;
+    std::size_t payload_len = 0U;
+    if (!r.read_u64(out.log_time) || !r.read_u64(out.create_time) || !r.read_string(out.name) ||
+        !r.read_string(out.media_type) || !r.read_u64_slice(payload_ptr, payload_len)) {
+        return Status::Error("malformed Attachment record");
+    }
+    const std::size_t crc_input_len = r.position();
+    if (!r.read_u32(out.crc) || r.remaining() != 0U) {
+        return Status::Error("malformed Attachment CRC trailer");
+    }
+    if (validate_crc && out.crc != 0U) {
+        if (crc32(data, crc_input_len) != out.crc) {
+            return Status::Error("MCAP attachment CRC-32 mismatch");
+        }
+    }
+    if (payload_len > 0U && payload_ptr != nullptr) {
+        out.data.assign(payload_ptr, payload_ptr + payload_len);
+    } else {
+        out.data.clear();
+    }
+    return Status::Ok();
+}
+
+Status decode_attachment_index(const uint8_t* data, std::size_t len, AttachmentIndex& out) {
+    ByteReader r(data, len);
+    if (!r.read_u64(out.offset) || !r.read_u64(out.length) || !r.read_u64(out.log_time) ||
+        !r.read_u64(out.create_time) || !r.read_u64(out.data_size) || !r.read_string(out.name) ||
+        !r.read_string(out.media_type) || r.remaining() != 0U) {
+        return Status::Error("malformed AttachmentIndex record");
     }
     return Status::Ok();
 }
@@ -717,6 +814,8 @@ void Writer::abort() noexcept {
     schema_order_.clear();
     channel_order_.clear();
     chunk_indexes_.clear();
+    attachment_indexes_.clear();
+    metadata_indexes_.clear();
     reset_chunk_state();
     stats_ = Statistics{};
 }
@@ -961,6 +1060,8 @@ Status Writer::open(const std::filesystem::path& path, const WriterOptions& opts
     schema_order_.clear();
     channel_order_.clear();
     chunk_indexes_.clear();
+    attachment_indexes_.clear();
+    metadata_indexes_.clear();
     reset_chunk_state();
     stats_ = Statistics{};
 
@@ -1102,6 +1203,68 @@ Status Writer::write_message(uint16_t channel_id, uint32_t sequence, uint64_t lo
     return Status::Ok();
 }
 
+Status Writer::add_metadata(const Metadata& metadata) {
+    if (file_ == nullptr) {
+        return Status::Error("writer is not open");
+    }
+    if (opts_.use_chunks && !chunk_buf_.empty()) {
+        Status cst = flush_chunk();
+        if (!cst) {
+            return cst;
+        }
+    }
+    std::vector<uint8_t> body;
+    Status st = encode_metadata(metadata, body);
+    if (!st) {
+        return st;
+    }
+    const uint64_t rec_offset = pos_;
+    st = write_record(RecordOpcode::kMetadata, body, true, false);
+    if (!st) {
+        return st;
+    }
+    MetadataIndex mi;
+    mi.offset = rec_offset;
+    mi.length = pos_ - rec_offset;
+    mi.name = metadata.name;
+    metadata_indexes_.push_back(std::move(mi));
+    ++stats_.metadata_count;
+    return Status::Ok();
+}
+
+Status Writer::add_attachment(const Attachment& attachment) {
+    if (file_ == nullptr) {
+        return Status::Error("writer is not open");
+    }
+    if (opts_.use_chunks && !chunk_buf_.empty()) {
+        Status cst = flush_chunk();
+        if (!cst) {
+            return cst;
+        }
+    }
+    std::vector<uint8_t> body;
+    Status st = encode_attachment(attachment, opts_.compute_data_crc, body);
+    if (!st) {
+        return st;
+    }
+    const uint64_t rec_offset = pos_;
+    st = write_record(RecordOpcode::kAttachment, body, true, false);
+    if (!st) {
+        return st;
+    }
+    AttachmentIndex ai;
+    ai.offset = rec_offset;
+    ai.length = pos_ - rec_offset;
+    ai.log_time = attachment.log_time;
+    ai.create_time = attachment.create_time;
+    ai.data_size = static_cast<uint64_t>(attachment.data.size());
+    ai.name = attachment.name;
+    ai.media_type = attachment.media_type;
+    attachment_indexes_.push_back(std::move(ai));
+    ++stats_.attachment_count;
+    return Status::Ok();
+}
+
 Status Writer::close() {
     if (file_ == nullptr) {
         return Status::Error("writer is not open");
@@ -1179,6 +1342,42 @@ Status Writer::close() {
             }
         }
         offsets.push_back(SummaryOffset{static_cast<uint8_t>(RecordOpcode::kChunkIndex),
+                                        group_start, pos_ - group_start});
+    }
+
+    if (!attachment_indexes_.empty()) {
+        const uint64_t group_start = pos_;
+        for (const auto& ai : attachment_indexes_) {
+            st = encode_attachment_index(ai, body);
+            if (!st) {
+                abort();
+                return st;
+            }
+            st = write_record(RecordOpcode::kAttachmentIndex, body, false, true);
+            if (!st) {
+                abort();
+                return st;
+            }
+        }
+        offsets.push_back(SummaryOffset{static_cast<uint8_t>(RecordOpcode::kAttachmentIndex),
+                                        group_start, pos_ - group_start});
+    }
+
+    if (!metadata_indexes_.empty()) {
+        const uint64_t group_start = pos_;
+        for (const auto& mi : metadata_indexes_) {
+            st = encode_metadata_index(mi, body);
+            if (!st) {
+                abort();
+                return st;
+            }
+            st = write_record(RecordOpcode::kMetadataIndex, body, false, true);
+            if (!st) {
+                abort();
+                return st;
+            }
+        }
+        offsets.push_back(SummaryOffset{static_cast<uint8_t>(RecordOpcode::kMetadataIndex),
                                         group_start, pos_ - group_start});
     }
 
@@ -1292,6 +1491,10 @@ Reader::Reader(Reader&& other) noexcept
       data_end_(other.data_end_), statistics_(std::move(other.statistics_)),
       schemas_(std::move(other.schemas_)), channels_(std::move(other.channels_)),
       chunk_indexes_(std::move(other.chunk_indexes_)),
+      attachments_(std::move(other.attachments_)),
+      attachment_indexes_(std::move(other.attachment_indexes_)),
+      metadata_(std::move(other.metadata_)),
+      metadata_indexes_(std::move(other.metadata_indexes_)),
       summary_offsets_(std::move(other.summary_offsets_)) {
     other.file_ = nullptr;
     other.file_size_ = 0U;
@@ -1313,6 +1516,10 @@ Reader& Reader::operator=(Reader&& other) noexcept {
         schemas_ = std::move(other.schemas_);
         channels_ = std::move(other.channels_);
         chunk_indexes_ = std::move(other.chunk_indexes_);
+        attachments_ = std::move(other.attachments_);
+        attachment_indexes_ = std::move(other.attachment_indexes_);
+        metadata_ = std::move(other.metadata_);
+        metadata_indexes_ = std::move(other.metadata_indexes_);
         summary_offsets_ = std::move(other.summary_offsets_);
         other.file_ = nullptr;
         other.file_size_ = 0U;
@@ -1337,6 +1544,10 @@ void Reader::close() noexcept {
     schemas_.clear();
     channels_.clear();
     chunk_indexes_.clear();
+    attachments_.clear();
+    attachment_indexes_.clear();
+    metadata_.clear();
+    metadata_indexes_.clear();
     summary_offsets_.clear();
 }
 
@@ -1532,6 +1743,20 @@ Status Reader::parse_summary_section(uint64_t summary_start, uint64_t summary_en
                 return st;
             }
             chunk_indexes_.push_back(std::move(ci));
+        } else if (op == static_cast<uint8_t>(RecordOpcode::kAttachmentIndex)) {
+            AttachmentIndex ai;
+            st = decode_attachment_index(body.data(), body.size(), ai);
+            if (!st) {
+                return st;
+            }
+            attachment_indexes_.push_back(std::move(ai));
+        } else if (op == static_cast<uint8_t>(RecordOpcode::kMetadataIndex)) {
+            MetadataIndex mi;
+            st = decode_metadata_index(body.data(), body.size(), mi);
+            if (!st) {
+                return st;
+            }
+            metadata_indexes_.push_back(std::move(mi));
         } else if (op == static_cast<uint8_t>(RecordOpcode::kStatistics)) {
             Statistics stats;
             st = decode_statistics(body.data(), body.size(), stats);
@@ -1675,7 +1900,8 @@ Status Reader::validate_and_locate_data_end(const ReaderOptions& opts) {
         }
 
         if ((op == static_cast<uint8_t>(RecordOpcode::kSchema) ||
-             op == static_cast<uint8_t>(RecordOpcode::kChannel)) &&
+             op == static_cast<uint8_t>(RecordOpcode::kChannel) ||
+             op == static_cast<uint8_t>(RecordOpcode::kMetadata)) &&
             blen <= 16U * 1024U * 1024U) {
             std::vector<uint8_t> body(static_cast<std::size_t>(blen));
             if (blen > 0U) {
@@ -1691,14 +1917,36 @@ Status Reader::validate_and_locate_data_end(const ReaderOptions& opts) {
                     return st;
                 }
                 schemas_[s.id] = std::move(s);
-            } else {
+            } else if (op == static_cast<uint8_t>(RecordOpcode::kChannel)) {
                 Channel ch;
                 st = decode_channel(body.data(), body.size(), ch);
                 if (!st) {
                     return st;
                 }
                 channels_[ch.id] = std::move(ch);
+            } else {
+                Metadata meta;
+                st = decode_metadata(body.data(), body.size(), meta);
+                if (!st) {
+                    return st;
+                }
+                metadata_.push_back(std::move(meta));
             }
+        } else if (op == static_cast<uint8_t>(RecordOpcode::kAttachment) &&
+                   blen <= 64U * 1024U * 1024U) {
+            std::vector<uint8_t> body(static_cast<std::size_t>(blen));
+            if (blen > 0U) {
+                st = read_at(cur + 9U, body.data(), body.size());
+                if (!st) {
+                    return st;
+                }
+            }
+            Attachment att;
+            st = decode_attachment(body.data(), body.size(), opts.validate_crcs, att);
+            if (!st) {
+                return st;
+            }
+            attachments_.push_back(std::move(att));
         }
 
         cur += 9U + blen;
@@ -1827,7 +2075,9 @@ Status Reader::read_messages(const MessageCallback& cb, const ReadFilter& filter
         }
         if (op == static_cast<uint8_t>(RecordOpcode::kHeader) ||
             op == static_cast<uint8_t>(RecordOpcode::kDataEnd) ||
-            op == static_cast<uint8_t>(RecordOpcode::kMessageIndex)) {
+            op == static_cast<uint8_t>(RecordOpcode::kMessageIndex) ||
+            op == static_cast<uint8_t>(RecordOpcode::kAttachment) ||
+            op == static_cast<uint8_t>(RecordOpcode::kMetadata)) {
             cur += blen;
             continue;
         }
@@ -1957,7 +2207,9 @@ Status Reader::next(MessageStream& stream, Message& out_msg, const Channel*& out
         }
         if (op == static_cast<uint8_t>(RecordOpcode::kHeader) ||
             op == static_cast<uint8_t>(RecordOpcode::kDataEnd) ||
-            op == static_cast<uint8_t>(RecordOpcode::kMessageIndex)) {
+            op == static_cast<uint8_t>(RecordOpcode::kMessageIndex) ||
+            op == static_cast<uint8_t>(RecordOpcode::kAttachment) ||
+            op == static_cast<uint8_t>(RecordOpcode::kMetadata)) {
             stream.offset_ += blen;
             continue;
         }

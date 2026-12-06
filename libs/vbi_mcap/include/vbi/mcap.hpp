@@ -93,6 +93,36 @@ struct Message {
     std::vector<uint8_t> data;
 };
 
+struct Attachment {
+    uint64_t log_time{0U};
+    uint64_t create_time{0U};
+    std::string name;
+    std::string media_type;
+    std::vector<uint8_t> data;
+    uint32_t crc{0U};
+};
+
+struct AttachmentIndex {
+    uint64_t offset{0U};
+    uint64_t length{0U};
+    uint64_t log_time{0U};
+    uint64_t create_time{0U};
+    uint64_t data_size{0U};
+    std::string name;
+    std::string media_type;
+};
+
+struct Metadata {
+    std::string name;
+    std::map<std::string, std::string> metadata;
+};
+
+struct MetadataIndex {
+    uint64_t offset{0U};
+    uint64_t length{0U};
+    std::string name;
+};
+
 struct Statistics {
     uint64_t message_count{0U};
     uint16_t schema_count{0U};
@@ -172,6 +202,8 @@ class Writer {
     [[nodiscard]] Status write_message(uint16_t channel_id, uint32_t sequence, uint64_t log_time,
                                        uint64_t publish_time, const uint8_t* data,
                                        std::size_t size);
+    [[nodiscard]] Status add_metadata(const Metadata& metadata);
+    [[nodiscard]] Status add_attachment(const Attachment& attachment);
 
     [[nodiscard]] Status close();
     void abort() noexcept;
@@ -218,6 +250,8 @@ class Writer {
     uint64_t chunk_start_time_{0U};
     uint64_t chunk_end_time_{0U};
     std::vector<ChunkIndex> chunk_indexes_;
+    std::vector<AttachmentIndex> attachment_indexes_;
+    std::vector<MetadataIndex> metadata_indexes_;
 };
 
 struct ReaderOptions {
@@ -275,6 +309,16 @@ class Reader {
     [[nodiscard]] const std::vector<ChunkIndex>& chunk_indexes() const noexcept {
         return chunk_indexes_;
     }
+    [[nodiscard]] const std::vector<Attachment>& attachments() const noexcept {
+        return attachments_;
+    }
+    [[nodiscard]] const std::vector<AttachmentIndex>& attachment_indexes() const noexcept {
+        return attachment_indexes_;
+    }
+    [[nodiscard]] const std::vector<Metadata>& metadata() const noexcept { return metadata_; }
+    [[nodiscard]] const std::vector<MetadataIndex>& metadata_indexes() const noexcept {
+        return metadata_indexes_;
+    }
     [[nodiscard]] const std::vector<SummaryOffset>& summary_offsets() const noexcept {
         return summary_offsets_;
     }
@@ -308,6 +352,10 @@ class Reader {
     mutable std::map<uint16_t, Schema> schemas_;
     mutable std::map<uint16_t, Channel> channels_;
     std::vector<ChunkIndex> chunk_indexes_;
+    std::vector<Attachment> attachments_;
+    std::vector<AttachmentIndex> attachment_indexes_;
+    std::vector<Metadata> metadata_;
+    std::vector<MetadataIndex> metadata_indexes_;
     std::vector<SummaryOffset> summary_offsets_;
 };
 

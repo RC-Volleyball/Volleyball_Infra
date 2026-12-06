@@ -4,8 +4,8 @@
 
 ## Design Overview
 
-- **Zero-pollution native subscription**: `vbi-bag record` discovers/opens `iceoryx2` `Slice<uint8_t>` + `vbi::MsgHeader` services, reads `ServiceDescriptor` (`vbi.encoding`, `vbi.schema`, `vbi.schema_hash`), auto-embeds concatenated `ros2msg` schemas via `vbi::cdr::schema_text()`, and tracks sequence gaps.
-- **Timestamps**: `log_time = now_boottime_ns()`, `publish_time = sensor_ts_ns` (or `pub_ts_ns` if zero, or `now_boottime_ns()`).
+- **Zero-pollution native subscription**: `vbi-bag record` discovers/opens `iceoryx2` `Slice<uint8_t>` + `vbi::MsgHeader` services, reads `ServiceDescriptor` (`vbi.encoding`, `vbi.schema`, `vbi.schema_hash`), auto-embeds concatenated `ros2msg` schemas via `vbi::cdr::schema_text()`, and tracks sequence gaps per `(topic, source_hash)` stream (recording `vbi.source_hash` in MCAP channel metadata).
+- **Timestamps (format v2)**: `log_time = now_boottime_ns()`, `publish_time = pub_ts_ns` (fallback `log_time` if `0`), while `sensor_ts_ns` and `trace_id` are preserved independently in the `vbi.msg_meta.v1` MCAP `Attachment` alongside `vbi.bag.format` (`format_version: "2"`) MCAP `Metadata`. Legacy v1 bags (missing `vbi.bag.format`) fall back to `msg.publish_time` for `sensor_ts_ns`.
 - **Bounded queue, ZSTD chunks & split rollover**: Decouples IPC polling from disk I/O via a `--max-queue-bytes` FIFO (default 64 MiB), buffers records into `--chunk-size-bytes` chunks (`--compression none|zstd`, or `--unchunked`), and rolls parts (`_0.mcap`, ...) at `--split-bytes N`.
 
 ## Atomic Commit & Event Window Model

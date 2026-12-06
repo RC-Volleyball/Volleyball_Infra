@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -165,5 +166,192 @@ inline std::string channel_encoding(const vbi::mcap::Channel& ch, const vbi::mca
     }
     return "raw";
 }
+
+inline constexpr const char* kMetaSourceHash = "vbi.source_hash";
+inline constexpr const char* kBagFormatMetaName = "vbi.bag.format";
+inline constexpr const char* kMsgMetaAttachmentName = "vbi.msg_meta.v1";
+
+inline std::string format_source_hash_hex(uint64_t hash) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(18U, '0');
+    out[0] = '0';
+    out[1] = 'x';
+    for (int i = 0; i < 16; ++i) {
+        const unsigned shift = static_cast<unsigned>((15 - i) * 4);
+        out[static_cast<std::size_t>(2 + i)] = kHex[(hash >> shift) & 0xFU];
+    }
+    return out;
+}
+
+inline std::optional<uint64_t> parse_source_hash_hex(std::string_view s) {
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    int base = 10;
+    if (s.size() > 2U && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s.remove_prefix(2U);
+        base = 16;
+    }
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    uint64_t val = 0U;
+    const char* begin = s.data();
+    const char* end = begin + s.size();
+    auto [ptr, ec] = std::from_chars(begin, end, val, base);
+    if (ec != std::errc{} || ptr != end) {
+        return std::nullopt;
+    }
+    return val;
+}
+
+inline vbi::mcap::Metadata make_v2_bag_metadata() {
+    vbi::mcap::Metadata m;
+    m.name = kBagFormatMetaName;
+    m.metadata["format_version"] = "2";
+    m.metadata["publish_time_source"] = "pub_ts_ns";
+    m.metadata["sensor_ts_attachment"] = kMsgMetaAttachmentName;
+    m.metadata["source_hash_channel_metadata"] = kMetaSourceHash;
+    return m;
+}
+
+inline int detect_bag_format_version(const vbi::mcap::Reader& reader) {
+    for (const auto& m : reader.metadata()) {
+        if (m.name == kBagFormatMetaName) {
+            auto it = m.metadata.find("format_version");
+            if (it != m.metadata.end() && it->second == "2") {
+                return 2;
+            }
+        }
+    }
+    return 1;
+}
+
+inline bool is_v2_bag(const vbi::mcap::Reader& reader) {
+    return detect_bag_format_version(reader) >= 2;
+}
+
+struct MsgMetaEntry {
+    uint16_t channel_id{0U};
+    uint16_t flags{0U};
+    uint32_t sequence{0U};
+    uint64_t log_time{0U};
+    uint64_t sensor_ts_ns{0U};
+    uint64_t trace_id{0U};
+};
+
+inline constexpr std::size_t kMsgMetaEntryBytes = 32U;
+
+inline void encode_le16(uint8_t* dst, uint16_t v) noexcept {
+    dst[0] = static_cast<uint8_t>(v & 0xFFU);
+    dst[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+}
+
+inline void encode_le32(uint8_t* dst, uint32_t v) noexcept {
+    dst[0] = static_cast<uint8_t>(v & 0xFFU);
+    dst[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    dst[2] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+    dst[3] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+}
+
+inline void encode_le64(uint8_t* dst, uint64_t v) noexcept {
+    for (std::size_t i = 0U; i < 8U; ++i) {
+        dst[i] = static_cast<uint8_t>((v >> (i * 8U)) & 0xFFU);
+    }
+}
+
+inline uint16_t decode_le16(const uint8_t* src) noexcept {
+    return static_cast<uint16_t>(static_cast<uint16_t>(src[0]) |
+                                 (static_cast<uint16_t>(src[1]) << 8U));
+}
+
+inline uint32_t decode_le32(const uint8_t* src) noexcept {
+    return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8U) |
+           (static_cast<uint32_t>(src[2]) << 16U) | (static_cast<uint32_t>(src[3]) << 24U);
+}
+
+inline uint64_t decode_le64(const uint8_t* src) noexcept {
+    uint64_t v = 0U;
+    for (std::size_t i = 0U; i < 8U; ++i) {
+        v |= (static_cast<uint64_t>(src[i]) << (i * 8U));
+    }
+    return v;
+}
+
+inline std::vector<uint8_t> encode_msg_meta_v1(const std::vector<MsgMetaEntry>& entries) {
+    std::vector<uint8_t> out(entries.size() * kMsgMetaEntryBytes);
+    for (std::size_t i = 0U; i < entries.size(); ++i) {
+        uint8_t* p = out.data() + i * kMsgMetaEntryBytes;
+        const auto& e = entries[i];
+        encode_le16(p + 0U, e.channel_id);
+        encode_le16(p + 2U, e.flags);
+        encode_le32(p + 4U, e.sequence);
+        encode_le64(p + 8U, e.log_time);
+        encode_le64(p + 16U, e.sensor_ts_ns);
+        encode_le64(p + 24U, e.trace_id);
+    }
+    return out;
+}
+
+inline vbi::mcap::Attachment make_msg_meta_attachment(const std::vector<MsgMetaEntry>& entries) {
+    vbi::mcap::Attachment att;
+    att.name = kMsgMetaAttachmentName;
+    att.media_type = "application/octet-stream";
+    if (!entries.empty()) {
+        att.create_time = entries.front().log_time;
+        att.log_time = entries.back().log_time;
+    }
+    att.data = encode_msg_meta_v1(entries);
+    return att;
+}
+
+class MsgMetaLookup {
+  public:
+    explicit MsgMetaLookup(const vbi::mcap::Reader& reader) {
+        for (const auto& att : reader.attachments()) {
+            if (att.name != kMsgMetaAttachmentName) {
+                continue;
+            }
+            const std::size_t count = att.data.size() / kMsgMetaEntryBytes;
+            entries_.reserve(entries_.size() + count);
+            for (std::size_t i = 0U; i < count; ++i) {
+                const uint8_t* p = att.data.data() + i * kMsgMetaEntryBytes;
+                MsgMetaEntry e;
+                e.channel_id = decode_le16(p + 0U);
+                e.flags = decode_le16(p + 2U);
+                e.sequence = decode_le32(p + 4U);
+                e.log_time = decode_le64(p + 8U);
+                e.sensor_ts_ns = decode_le64(p + 16U);
+                e.trace_id = decode_le64(p + 24U);
+                entries_.push_back(e);
+            }
+        }
+    }
+
+    void reset_cursor() noexcept { cursor_ = 0U; }
+
+    [[nodiscard]] std::optional<MsgMetaEntry> find(const vbi::mcap::Message& msg) noexcept {
+        if (entries_.empty()) {
+            return std::nullopt;
+        }
+        auto matches = [&](const MsgMetaEntry& e) noexcept {
+            return e.channel_id == msg.channel_id && e.sequence == msg.sequence &&
+                   e.log_time == msg.log_time;
+        };
+        const std::size_t n = entries_.size();
+        for (std::size_t off = 0U; off < n; ++off) {
+            const std::size_t idx = (cursor_ + off) % n;
+            if (matches(entries_[idx])) {
+                cursor_ = (idx + 1U) % n;
+                return entries_[idx];
+            }
+        }
+        return std::nullopt;
+    }
+
+  private:
+    std::vector<MsgMetaEntry> entries_;
+    std::size_t cursor_{0U};
+};
 
 } // namespace vbi::bag

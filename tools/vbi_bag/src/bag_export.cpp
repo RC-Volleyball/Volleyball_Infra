@@ -59,15 +59,15 @@ void write_csv_header(std::FILE* f, CsvDecoderKind kind) {
     std::fprintf(f, "\n");
 }
 
-void write_csv_row(std::FILE* f, const vbi::mcap::Message& msg, CsvDecoderKind kind) {
-    uint64_t sensor_ts_ns = msg.publish_time;
-    const uint64_t trace_id = 0U;
+void write_csv_row(std::FILE* f, const vbi::mcap::Message& msg, CsvDecoderKind kind,
+                   uint64_t meta_sensor_ts_ns, uint64_t trace_id, bool is_v2) {
+    uint64_t sensor_ts_ns = meta_sensor_ts_ns;
     const std::string hex = bytes_to_hex(msg.data);
 
     if (kind == CsvDecoderKind::kBallObs3D && msg.data.size() >= sizeof(BallObservation3D)) {
         BallObservation3D obs{};
         std::memcpy(&obs, msg.data.data(), sizeof(BallObservation3D));
-        if (obs.stamp_ns != 0U) {
+        if ((!is_v2 || sensor_ts_ns == 0U) && obs.stamp_ns != 0U) {
             sensor_ts_ns = obs.stamp_ns;
         }
         std::fprintf(f,
@@ -88,7 +88,7 @@ void write_csv_row(std::FILE* f, const vbi::mcap::Message& msg, CsvDecoderKind k
     if (kind == CsvDecoderKind::kBallObs256 && msg.data.size() >= sizeof(BallObservation256)) {
         BallObservation256 obs{};
         std::memcpy(&obs, msg.data.data(), sizeof(BallObservation256));
-        if (obs.capture_ts_ns != 0U) {
+        if ((!is_v2 || sensor_ts_ns == 0U) && obs.capture_ts_ns != 0U) {
             sensor_ts_ns = obs.capture_ts_ns;
         }
         std::fprintf(f,
@@ -267,7 +267,8 @@ void normalize_pixels(const uint8_t* src, uint32_t width, uint32_t height, uint3
     }
 }
 
-bool decode_cdr_ros_image(const vbi::mcap::Message& msg, DecodedImage& out) {
+bool decode_cdr_ros_image(const vbi::mcap::Message& msg, uint64_t fallback_sensor_ts_ns,
+                          DecodedImage& out) {
     if (msg.data.size() < 4U || msg.data[0] != 0x00U || msg.data[1] != 0x01U) {
         return false;
     }
@@ -305,7 +306,7 @@ bool decode_cdr_ros_image(const vbi::mcap::Message& msg, DecodedImage& out) {
             static_cast<uint64_t>(static_cast<uint32_t>(sec)) * uint64_t{1000000000U} +
             static_cast<uint64_t>(nanosec);
     } else {
-        out.sensor_ts_ns = msg.publish_time;
+        out.sensor_ts_ns = fallback_sensor_ts_ns;
     }
     (void)is_bigendian;
     return true;
@@ -313,12 +314,12 @@ bool decode_cdr_ros_image(const vbi::mcap::Message& msg, DecodedImage& out) {
 
 bool decode_image_message(const vbi::mcap::Message& msg, const vbi::mcap::Channel& ch,
                           const vbi::mcap::Schema* schema, const ExportImageOptions& opts,
-                          DecodedImage& out) {
+                          uint64_t fallback_sensor_ts_ns, DecodedImage& out) {
     const std::string schema_name = channel_schema_name(ch, schema);
     const std::string enc = channel_encoding(ch, schema);
 
     if (schema_name == "sensor_msgs/msg/Image" || enc == "cdr") {
-        if (decode_cdr_ros_image(msg, out)) {
+        if (decode_cdr_ros_image(msg, fallback_sensor_ts_ns, out)) {
             return true;
         }
     }
@@ -330,7 +331,7 @@ bool decode_image_message(const vbi::mcap::Message& msg, const vbi::mcap::Channe
         if ((c == 1U || c == 3U || c == 4U) &&
             static_cast<uint64_t>(*opts.width) * (*opts.height) * c == msg.data.size()) {
             normalize_pixels(msg.data.data(), *opts.width, *opts.height, c, 0U, swap_rb, out);
-            out.sensor_ts_ns = msg.publish_time;
+            out.sensor_ts_ns = fallback_sensor_ts_ns;
             return true;
         }
     }
@@ -350,7 +351,7 @@ bool decode_image_message(const vbi::mcap::Message& msg, const vbi::mcap::Channe
         if ((mc == 1U || mc == 3U || mc == 4U) &&
             static_cast<uint64_t>(*mw) * (*mh) * mc == msg.data.size()) {
             normalize_pixels(msg.data.data(), *mw, *mh, mc, 0U, swap_rb, out);
-            out.sensor_ts_ns = msg.publish_time;
+            out.sensor_ts_ns = fallback_sensor_ts_ns;
             return true;
         }
     }
@@ -365,7 +366,7 @@ bool decode_image_message(const vbi::mcap::Message& msg, const vbi::mcap::Channe
                 msg.data.size()) {
             normalize_pixels(msg.data.data() + sizeof(StereoImageHeader), hdr.width, hdr.height,
                              hdr.channels, 0U, swap_rb, out);
-            out.sensor_ts_ns = msg.publish_time;
+            out.sensor_ts_ns = fallback_sensor_ts_ns;
             return true;
         }
     }
@@ -383,7 +384,7 @@ bool decode_image_message(const vbi::mcap::Message& msg, const vbi::mcap::Channe
         if ((c == 1U || c == 3U || c == 4U) &&
             static_cast<uint64_t>(sw) * sh * c == msg.data.size()) {
             normalize_pixels(msg.data.data(), sw, sh, c, 0U, swap_rb, out);
-            out.sensor_ts_ns = msg.publish_time;
+            out.sensor_ts_ns = fallback_sensor_ts_ns;
             return true;
         }
     }
@@ -502,6 +503,9 @@ int run_export_csv(const ExportCsvOptions& opts) {
         return &inserted->second;
     };
 
+    const bool is_v2 = is_v2_bag(reader);
+    MsgMetaLookup meta_lookup(reader);
+
     bool io_failed = false;
     st = reader.read_messages(
         [&](const vbi::mcap::Message& msg, const vbi::mcap::Channel& ch,
@@ -511,9 +515,14 @@ int run_export_csv(const ExportCsvOptions& opts) {
                 io_failed = true;
                 return false;
             }
+            const auto meta = meta_lookup.find(msg);
+            const uint64_t meta_sensor_ts =
+                meta.has_value() ? meta->sensor_ts_ns : (is_v2 ? 0ULL : msg.publish_time);
+            const uint64_t trace_id = meta.has_value() ? meta->trace_id : 0ULL;
             const CsvDecoderKind row_kind = classify_csv_decoder(channel_schema_name(ch, schema));
             write_csv_row(target->file, msg,
-                          (row_kind == target->kind) ? row_kind : CsvDecoderKind::kRaw);
+                          (row_kind == target->kind) ? row_kind : CsvDecoderKind::kRaw,
+                          meta_sensor_ts, trace_id, is_v2);
             ++target->rows;
             return true;
         },
@@ -592,6 +601,9 @@ int run_export_image(const ExportImageOptions& opts) {
     vbi::mcap::ReadFilter filter;
     filter.topics.insert(opts.topics.begin(), opts.topics.end());
 
+    const bool is_v2 = is_v2_bag(reader);
+    MsgMetaLookup meta_lookup(reader);
+
     uint64_t frame_idx = 0U;
     uint64_t skipped = 0U;
     bool write_failed = false;
@@ -602,8 +614,11 @@ int run_export_image(const ExportImageOptions& opts) {
             if (opts.topics.empty() && !is_image_channel(ch, schema)) {
                 return true;
             }
+            const auto meta = meta_lookup.find(msg);
+            const uint64_t fallback_sensor_ts =
+                meta.has_value() ? meta->sensor_ts_ns : (is_v2 ? 0ULL : msg.publish_time);
             DecodedImage img;
-            if (!decode_image_message(msg, ch, schema, opts, img)) {
+            if (!decode_image_message(msg, ch, schema, opts, fallback_sensor_ts, img)) {
                 ++skipped;
                 return true;
             }

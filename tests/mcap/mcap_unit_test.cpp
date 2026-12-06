@@ -430,4 +430,67 @@ TEST(McapUnitTest, ChunkedZstdIndexesAndStreamingRoundtrip) {
     EXPECT_EQ(streamed_seqs.back(), 12U);
 }
 
+TEST(McapUnitTest, MetadataAndAttachmentRoundtripAndCrcRejection) {
+    TempDir tmp;
+    ASSERT_FALSE(tmp.path().empty());
+    const auto mcap_path = tmp.path() / "meta_att.mcap";
+
+    vbi::mcap::Writer writer;
+    vbi::mcap::WriterOptions wopts;
+    wopts.compute_data_crc = true;
+    wopts.compute_summary_crc = true;
+    wopts.verify_on_close = true;
+    wopts.use_chunks = true;
+    ASSERT_TRUE(writer.open(mcap_path, wopts).ok);
+
+    vbi::mcap::Metadata meta;
+    meta.name = "vbi.bag.format";
+    meta.metadata["format_version"] = "2";
+    meta.metadata["publish_time_source"] = "pub_ts_ns";
+    ASSERT_TRUE(writer.add_metadata(meta).ok);
+
+    vbi::mcap::Schema s{0U, "Test", "pod", {1, 2}};
+    ASSERT_TRUE(writer.add_schema(s).ok);
+    vbi::mcap::Channel ch{0U, s.id, "/test", "pod", {}};
+    ASSERT_TRUE(writer.add_channel(ch).ok);
+    const std::vector<uint8_t> payload(16U, 0x33U);
+    ASSERT_TRUE(writer.write_message(ch.id, 1U, 1000ULL, 900ULL, payload.data(), payload.size()).ok);
+
+    vbi::mcap::Attachment att;
+    att.log_time = 1000ULL;
+    att.create_time = 1000ULL;
+    att.name = "vbi.msg_meta.v1";
+    att.media_type = "application/octet-stream";
+    att.data = {0x01U, 0x02U, 0x03U, 0x04U, 0xAAU, 0xBBU, 0xCCU, 0xDDU};
+    ASSERT_TRUE(writer.add_attachment(att).ok);
+    ASSERT_TRUE(writer.close().ok);
+
+    vbi::mcap::Reader reader;
+    ASSERT_TRUE(reader.open(mcap_path).ok);
+    ASSERT_TRUE(reader.statistics().has_value());
+    EXPECT_EQ(reader.statistics()->metadata_count, 1U);
+    EXPECT_EQ(reader.statistics()->attachment_count, 1U);
+    ASSERT_EQ(reader.metadata().size(), 1U);
+    EXPECT_EQ(reader.metadata()[0].name, "vbi.bag.format");
+    EXPECT_EQ(reader.metadata()[0].metadata.at("format_version"), "2");
+    EXPECT_EQ(reader.metadata()[0].metadata.at("publish_time_source"), "pub_ts_ns");
+    ASSERT_EQ(reader.attachments().size(), 1U);
+    EXPECT_EQ(reader.attachments()[0].name, "vbi.msg_meta.v1");
+    EXPECT_EQ(reader.attachments()[0].media_type, "application/octet-stream");
+    EXPECT_EQ(reader.attachments()[0].data, att.data);
+    EXPECT_NE(reader.attachments()[0].crc, 0U);
+    ASSERT_EQ(reader.attachment_indexes().size(), 1U);
+    ASSERT_EQ(reader.metadata_indexes().size(), 1U);
+
+    // Corrupt a byte inside the attachment payload and ensure CRC validation rejects it.
+    auto raw = read_all_bytes(mcap_path);
+    const auto& aidx = reader.attachment_indexes()[0];
+    ASSERT_LT(aidx.offset + aidx.length - 8U, raw.size());
+    raw[static_cast<std::size_t>(aidx.offset + aidx.length - 6U)] ^= 0x55U;
+    const auto bad_att_path = tmp.path() / "bad_att.mcap";
+    write_all_bytes(bad_att_path, raw);
+    vbi::mcap::Reader bad_reader;
+    EXPECT_FALSE(bad_reader.open(bad_att_path).ok);
+}
+
 } // namespace

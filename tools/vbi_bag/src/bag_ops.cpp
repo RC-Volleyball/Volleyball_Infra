@@ -49,6 +49,8 @@ class PlaySignalScope {
 struct ChannelInfoStats {
     uint64_t messages{0U};
     uint64_t seq_gaps{0U};
+    uint64_t seq_resets{0U};
+    uint64_t duplicates{0U};
     uint64_t min_log_time{0U};
     uint64_t max_log_time{0U};
     uint64_t min_pub_time{0U};
@@ -61,15 +63,6 @@ class ChannelCopyMapper {
   public:
     vbi::mcap::Status ensure(vbi::mcap::Writer& writer, const vbi::mcap::Channel& src_ch,
                              const vbi::mcap::Schema* src_schema, uint16_t& out_cid) {
-        auto ch_key = std::make_tuple(src_ch.topic, src_ch.message_encoding,
-                                      src_schema != nullptr ? src_schema->name : std::string{},
-                                      src_ch.metadata);
-        auto cit = channel_map_.find(ch_key);
-        if (cit != channel_map_.end()) {
-            out_cid = cit->second;
-            return vbi::mcap::Status::Ok();
-        }
-
         uint16_t new_schema_id = 0U;
         if (src_schema != nullptr) {
             auto skey = std::make_tuple(src_schema->name, src_schema->encoding, src_schema->data);
@@ -86,6 +79,14 @@ class ChannelCopyMapper {
                 new_schema_id = s_copy.id;
                 schema_map_.emplace(std::move(skey), new_schema_id);
             }
+        }
+
+        auto ch_key = std::make_tuple(src_ch.topic, src_ch.message_encoding, new_schema_id,
+                                      src_ch.metadata);
+        auto cit = channel_map_.find(ch_key);
+        if (cit != channel_map_.end()) {
+            out_cid = cit->second;
+            return vbi::mcap::Status::Ok();
         }
 
         vbi::mcap::Channel ch_copy = src_ch;
@@ -108,7 +109,7 @@ class ChannelCopyMapper {
   private:
     using SchemaKey = std::tuple<std::string, std::string, std::vector<uint8_t>>;
     using ChannelKey =
-        std::tuple<std::string, std::string, std::string, std::map<std::string, std::string>>;
+        std::tuple<std::string, std::string, uint16_t, std::map<std::string, std::string>>;
 
     std::map<SchemaKey, uint16_t> schema_map_;
     std::map<ChannelKey, uint16_t> channel_map_;
@@ -145,6 +146,8 @@ int run_info(const InfoOptions& opts) {
     std::map<uint16_t, ChannelInfoStats> ch_stats;
     uint64_t total_msgs = 0U;
     uint64_t total_gaps = 0U;
+    uint64_t total_resets = 0U;
+    uint64_t total_dups = 0U;
     uint64_t min_log = 0U;
     uint64_t max_log = 0U;
     uint64_t min_pub = 0U;
@@ -164,13 +167,30 @@ int run_info(const InfoOptions& opts) {
             cs.min_pub_time = std::min(cs.min_pub_time, msg.publish_time);
             cs.max_pub_time = std::max(cs.max_pub_time, msg.publish_time);
         }
-        if (cs.has_last_seq && msg.sequence > cs.last_seq + 1U) {
-            const uint64_t g = static_cast<uint64_t>(msg.sequence - cs.last_seq - 1U);
-            cs.seq_gaps += g;
-            total_gaps += g;
+        if (cs.has_last_seq) {
+            if (msg.sequence > cs.last_seq) {
+                const uint64_t diff =
+                    static_cast<uint64_t>(msg.sequence) - static_cast<uint64_t>(cs.last_seq);
+                if (diff > 1ULL) {
+                    const uint64_t g = diff - 1ULL;
+                    cs.seq_gaps += g;
+                    total_gaps += g;
+                }
+                cs.last_seq = msg.sequence;
+            } else if (cs.last_seq == UINT32_MAX && msg.sequence == 0U) {
+                cs.last_seq = 0U;
+            } else if (msg.sequence < cs.last_seq) {
+                ++cs.seq_resets;
+                ++total_resets;
+                cs.last_seq = msg.sequence;
+            } else {
+                ++cs.duplicates;
+                ++total_dups;
+            }
+        } else {
+            cs.last_seq = msg.sequence;
+            cs.has_last_seq = true;
         }
-        cs.last_seq = msg.sequence;
-        cs.has_last_seq = true;
         ++cs.messages;
 
         if (total_msgs == 0U) {
@@ -193,9 +213,14 @@ int run_info(const InfoOptions& opts) {
         return 1;
     }
 
+    const int fmt_ver = detect_bag_format_version(reader);
+    const char* pub_semantics = (fmt_ver >= 2) ? "pub_ts_ns" : "legacy_sensor_ts";
+
     if (opts.json) {
         nlohmann::json j;
         j["path"] = opts.input_path;
+        j["format_version"] = fmt_ver;
+        j["publish_time_semantics"] = pub_semantics;
         j["profile"] = reader.header().profile;
         j["library"] = reader.header().library;
         j["file_size_bytes"] = reader.file_size();
@@ -210,6 +235,8 @@ int run_info(const InfoOptions& opts) {
         j["min_publish_time_ns"] = min_pub;
         j["max_publish_time_ns"] = max_pub;
         j["total_sequence_gaps"] = total_gaps;
+        j["total_sequence_resets"] = total_resets;
+        j["total_duplicate_sequences"] = total_dups;
         j["data_section_crc"] = reader.data_end().data_section_crc;
         j["summary_crc"] = reader.footer().summary_crc;
 
@@ -245,6 +272,8 @@ int run_info(const InfoOptions& opts) {
                 {"encoding", channel_encoding(ch, s_ptr)},
                 {"message_count", cs.messages},
                 {"sequence_gaps", cs.seq_gaps},
+                {"sequence_resets", cs.seq_resets},
+                {"duplicate_sequences", cs.duplicates},
                 {"min_log_time_ns", cs.min_log_time},
                 {"max_log_time_ns", cs.max_log_time},
                 {"min_publish_time_ns", cs.min_pub_time},
@@ -258,6 +287,7 @@ int run_info(const InfoOptions& opts) {
     }
 
     std::printf("path:            %s\n", opts.input_path.c_str());
+    std::printf("format_version:  v%d (%s)\n", fmt_ver, pub_semantics);
     std::printf("profile/library: %s / %s\n", reader.header().profile.c_str(),
                 reader.header().library.c_str());
     std::printf("size:            %llu bytes\n",
@@ -393,16 +423,26 @@ int run_play(const PlayOptions& opts) {
         PlayPub pp;
         pp.out_topic = out_topic;
         pp.source_hash = vbi::fnv1a_64(out_topic);
+        auto sh_it = ch.metadata.find(kMetaSourceHash);
+        if (sh_it != ch.metadata.end()) {
+            if (const auto parsed = parse_source_hash_hex(sh_it->second); parsed.has_value()) {
+                pp.source_hash = *parsed;
+            }
+        }
         pp.service = std::move(*svc_res);
         pp.publisher = std::move(*pub_res);
         publishers.emplace(cid, std::move(pp));
     }
+
+    const bool is_v2 = is_v2_bag(reader);
+    MsgMetaLookup meta_lookup(reader);
 
     PlaySignalScope signals;
     uint64_t total_replayed = 0U;
     uint64_t loops = 0U;
 
     do {
+        meta_lookup.reset_cursor();
         bool has_first = false;
         uint64_t first_log_ns = 0U;
         uint64_t wall_start_ns = 0U;
@@ -451,11 +491,15 @@ int run_play(const PlayOptions& opts) {
                     auto slice = sample_res->payload_mut();
                     std::memcpy(slice.data(), msg.data.data(), msg.data.size());
                 }
+                const auto meta = meta_lookup.find(msg);
                 auto& hdr = sample_res->user_header_mut();
                 hdr.seq = msg.sequence;
-                hdr.sensor_ts_ns = msg.publish_time;
+                hdr.sensor_ts_ns =
+                    meta.has_value() ? meta->sensor_ts_ns : (is_v2 ? 0ULL : msg.publish_time);
                 hdr.pub_ts_ns = vbi::now_boottime_ns();
+                hdr.trace_id = meta.has_value() ? meta->trace_id : 0ULL;
                 hdr.source_hash = pp.source_hash;
+                hdr.flags = meta.has_value() ? meta->flags : 0U;
                 hdr.payload_bytes = static_cast<uint32_t>(msg.data.size());
 
                 auto send_res = iox2::send(iox2::assume_init(std::move(*sample_res)));
@@ -511,6 +555,16 @@ int run_extract(const ExtractOptions& opts) {
                      opts.output_path.c_str(), st.message.c_str());
         return 1;
     }
+    st = writer.add_metadata(make_v2_bag_metadata());
+    if (!st) {
+        writer.abort();
+        std::fprintf(stderr, "vbi-bag extract: failed to write metadata: %s\n", st.message.c_str());
+        return 1;
+    }
+
+    const bool is_v2 = is_v2_bag(reader);
+    MsgMetaLookup meta_lookup(reader);
+    std::vector<MsgMetaEntry> out_meta;
 
     vbi::mcap::ReadFilter filter;
     filter.topics.insert(opts.topics.begin(), opts.topics.end());
@@ -530,7 +584,19 @@ int run_extract(const ExtractOptions& opts) {
             }
             write_err = writer.write_message(new_cid, msg.sequence, msg.log_time, msg.publish_time,
                                              msg.data.data(), msg.data.size());
-            return write_err.ok;
+            if (!write_err) {
+                return false;
+            }
+            const auto meta = meta_lookup.find(msg);
+            out_meta.push_back(MsgMetaEntry{
+                new_cid,
+                meta.has_value() ? meta->flags : static_cast<uint16_t>(0U),
+                msg.sequence,
+                msg.log_time,
+                meta.has_value() ? meta->sensor_ts_ns : (is_v2 ? 0ULL : msg.publish_time),
+                meta.has_value() ? meta->trace_id : 0ULL,
+            });
+            return true;
         },
         filter);
     if (!st) {
@@ -542,6 +608,15 @@ int run_extract(const ExtractOptions& opts) {
         writer.abort();
         std::fprintf(stderr, "vbi-bag extract: write error: %s\n", write_err.message.c_str());
         return 1;
+    }
+
+    if (!out_meta.empty()) {
+        st = writer.add_attachment(make_msg_meta_attachment(out_meta));
+        if (!st) {
+            writer.abort();
+            std::fprintf(stderr, "vbi-bag extract: attachment error: %s\n", st.message.c_str());
+            return 1;
+        }
     }
 
     const uint64_t count = writer.message_count();
@@ -573,6 +648,8 @@ int run_merge(const MergeOptions& opts) {
         vbi::mcap::Message msg;
         const vbi::mcap::Channel* ch{nullptr};
         const vbi::mcap::Schema* schema{nullptr};
+        std::optional<MsgMetaLookup> meta_lookup;
+        bool is_v2{false};
         bool has_more{false};
     };
 
@@ -584,6 +661,8 @@ int run_merge(const MergeOptions& opts) {
                          opts.input_paths[i].c_str(), st.message.c_str());
             return 1;
         }
+        inputs[i].is_v2 = is_v2_bag(inputs[i].reader);
+        inputs[i].meta_lookup.emplace(inputs[i].reader);
         st = inputs[i].reader.open_stream(inputs[i].stream);
         if (!st) {
             std::fprintf(stderr, "vbi-bag merge: failed to open stream '%s': %s\n",
@@ -606,6 +685,12 @@ int run_merge(const MergeOptions& opts) {
                      opts.output_path.c_str(), st.message.c_str());
         return 1;
     }
+    st = writer.add_metadata(make_v2_bag_metadata());
+    if (!st) {
+        writer.abort();
+        std::fprintf(stderr, "vbi-bag merge: metadata error: %s\n", st.message.c_str());
+        return 1;
+    }
 
     struct HeapEntry {
         uint64_t log_time{0U};
@@ -625,6 +710,7 @@ int run_merge(const MergeOptions& opts) {
     }
 
     ChannelCopyMapper mapper;
+    std::vector<MsgMetaEntry> out_meta;
     while (!pq.empty()) {
         const auto top = pq.top();
         pq.pop();
@@ -643,6 +729,15 @@ int run_merge(const MergeOptions& opts) {
             std::fprintf(stderr, "vbi-bag merge: write error: %s\n", st.message.c_str());
             return 1;
         }
+        const auto meta = cur.meta_lookup->find(cur.msg);
+        out_meta.push_back(MsgMetaEntry{
+            new_cid,
+            meta.has_value() ? meta->flags : static_cast<uint16_t>(0U),
+            cur.msg.sequence,
+            cur.msg.log_time,
+            meta.has_value() ? meta->sensor_ts_ns : (cur.is_v2 ? 0ULL : cur.msg.publish_time),
+            meta.has_value() ? meta->trace_id : 0ULL,
+        });
         st = cur.reader.next(cur.stream, cur.msg, cur.ch, cur.schema, cur.has_more);
         if (!st) {
             writer.abort();
@@ -651,6 +746,15 @@ int run_merge(const MergeOptions& opts) {
         }
         if (cur.has_more) {
             pq.push(HeapEntry{cur.msg.log_time, top.input_idx});
+        }
+    }
+
+    if (!out_meta.empty()) {
+        st = writer.add_attachment(make_msg_meta_attachment(out_meta));
+        if (!st) {
+            writer.abort();
+            std::fprintf(stderr, "vbi-bag merge: attachment error: %s\n", st.message.c_str());
+            return 1;
         }
     }
 
@@ -693,15 +797,32 @@ int run_split(const SplitOptions& opts) {
     std::vector<std::string> outputs;
     uint64_t total_msgs = 0U;
     vbi::mcap::Status write_err = vbi::mcap::Status::Ok();
+    const bool is_v2 = is_v2_bag(reader);
+    MsgMetaLookup meta_lookup(reader);
+    std::vector<MsgMetaEntry> part_meta;
 
     auto open_part = [&]() -> vbi::mcap::Status {
         mapper.reset();
+        part_meta.clear();
         const auto p = make_split_part_path(opts.output_prefix, part_idx);
-        return writer.open(p, default_atomic_writer_opts());
+        vbi::mcap::Status ost = writer.open(p, default_atomic_writer_opts());
+        if (!ost) {
+            return ost;
+        }
+        return writer.add_metadata(make_v2_bag_metadata());
     };
     auto close_part = [&]() -> vbi::mcap::Status {
         if (!writer.is_open()) {
             return vbi::mcap::Status::Ok();
+        }
+        if (!part_meta.empty()) {
+            vbi::mcap::Status ast = writer.add_attachment(make_msg_meta_attachment(part_meta));
+            if (!ast) {
+                writer.abort();
+                part_meta.clear();
+                return ast;
+            }
+            part_meta.clear();
         }
         const auto p = writer.output_path().string();
         vbi::mcap::Status cst = writer.close();
@@ -737,6 +858,15 @@ int run_split(const SplitOptions& opts) {
         if (!write_err) {
             return false;
         }
+        const auto meta = meta_lookup.find(msg);
+        part_meta.push_back(MsgMetaEntry{
+            new_cid,
+            meta.has_value() ? meta->flags : static_cast<uint16_t>(0U),
+            msg.sequence,
+            msg.log_time,
+            meta.has_value() ? meta->sensor_ts_ns : (is_v2 ? 0ULL : msg.publish_time),
+            meta.has_value() ? meta->trace_id : 0ULL,
+        });
         ++total_msgs;
         return true;
     });
